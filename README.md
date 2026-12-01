@@ -74,6 +74,8 @@ It is **not** a desktop shell or compositor replacement.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contributor guidance.
 
+See [MAINTAINERS.md](MAINTAINERS.md) for trusted release signers and the signature policy.
+
 ---
 
 ## License
