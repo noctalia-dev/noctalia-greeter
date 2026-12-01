@@ -6,8 +6,19 @@ on:
       - 'v*'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: aur-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  verify:
+    uses: ./.github/workflows/verify-release-tag.yml
+
   aur-sync:
+    needs: verify
     name: Sync PKGBUILD with release
     runs-on: ubuntu-latest
     container:
@@ -26,6 +37,12 @@ jobs:
         run: |
           set -euo pipefail
           pacman -Syu --noconfirm git base-devel pacman-contrib openssh
+
+      - name: Check out verified release commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.verify.outputs.commit }}
+          persist-credentials: false
 
       - name: Create build user
         run: |
@@ -83,10 +100,17 @@ jobs:
 
       - name: Commit and push changes
         env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          VERIFIED_TAG_OBJECT: ${{ needs.verify.outputs.tag_object }}
           PKGVER: ${{ steps.vars.outputs.pkgver }}
         working-directory: ${{ github.workspace }}/aur
         run: |
           set -euo pipefail
+          remote_tag=$(git -C "$GITHUB_WORKSPACE" ls-remote --exit-code --refs origin "refs/tags/$RELEASE_TAG")
+          if [[ "$remote_tag" != "$VERIFIED_TAG_OBJECT"$'\t'"refs/tags/$RELEASE_TAG" ]]; then
+            printf 'Release tag changed after signature verification.\n' >&2
+            exit 1
+          fi
           git config --global --add safe.directory "$PWD"
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
