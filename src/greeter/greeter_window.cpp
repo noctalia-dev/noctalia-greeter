@@ -177,8 +177,8 @@ void GreeterWindow::renderNow() {
     return;
   }
 
-  paintFrame();
   requestNextFrame();
+  paintFrame();
 }
 
 void GreeterWindow::applySurfaceScale() {
@@ -255,9 +255,7 @@ void GreeterWindow::paintFrame() {
   }
 
   const bool needsLayout = m_layoutNeeded || m_greeterSurface.sceneRoot()->layoutDirty();
-  const bool needsRedraw = m_redrawNeeded || needsLayout || m_greeterSurface.sceneRoot()->paintDirty();
-
-  if (!needsRedraw) {
+  if (!needsRedraw()) {
     return;
   }
 
@@ -275,6 +273,14 @@ void GreeterWindow::paintFrame() {
     );
     m_loggedFirstFrame = true;
   }
+}
+
+bool GreeterWindow::needsRedraw() const noexcept {
+  return m_redrawNeeded
+      || m_layoutNeeded
+      || m_greeterSurface.sceneRoot()->layoutDirty()
+      || m_greeterSurface.sceneRoot()->paintDirty()
+      || m_greeterSurface.animating();
 }
 
 void GreeterWindow::requestNextFrame() {
@@ -302,15 +308,12 @@ void GreeterWindow::handleFrameDone(void* data, wl_callback* callback, std::uint
     return;
   }
 
-  const bool dirty = self->m_redrawNeeded
-      || self->m_layoutNeeded
-      || self->m_greeterSurface.sceneRoot()->paintDirty()
-      || self->m_greeterSurface.sceneRoot()->layoutDirty();
+  const bool dirty = self->needsRedraw();
+  // Request the next callback before committing, so it is attached to this frame and keeps animations running.
+  self->requestNextFrame();
   if (dirty) {
     self->paintFrame();
   }
-
-  self->requestNextFrame();
 }
 
 void GreeterWindow::applyConfigure(std::uint32_t width, std::uint32_t height) {

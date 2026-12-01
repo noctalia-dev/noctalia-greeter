@@ -22,11 +22,13 @@
 #include "render/scene/rect_node.h"
 #include "render/scene/wallpaper_node.h"
 #include "theme/builtin_palettes.h"
+#include "time/time_format.h"
 #include "ui/controls/box.h"
 #include "ui/controls/button.h"
 #include "ui/controls/glyph.h"
 #include "ui/controls/input.h"
 #include "ui/controls/label.h"
+#include "ui/controls/scrollbar.h"
 #include "ui/controls/search_field.h"
 #include "ui/palette.h"
 #include "ui/style.h"
@@ -49,8 +51,11 @@
 
 namespace {
   constexpr Logger kLog("greeter-surface");
+  constexpr const char* kAuthCancelStatus = "Waiting for the previous login attempt to finish...";
   constexpr float kHeaderUserIconBase = 64.0f;
   constexpr float kHeaderAvatarBorderScale = 2.0f;
+  // Blur taps at quarter resolution; matches the shader's 40-tap cap.
+  constexpr float kWallpaperMaxBlurRadius = 40.0f;
 
   Button::ButtonStateColors
   makePaletteState(ColorRole bg, std::optional<ColorRole> border, ColorRole label, float alpha = 1.0f) {
@@ -73,6 +78,7 @@ namespace {
   }
 
   constexpr std::size_t kUserDropdownMaxVisibleRows = 8;
+  constexpr std::size_t kSelectorMenuMaxVisibleRows = 8;
   const float kUserMenuPadding = Style::spaceSm();
   const float kUserMenuRowGap = Style::spaceXs();
   const float kUserMenuRowIconGap = Style::spaceSm();
@@ -249,6 +255,24 @@ void GreeterSurface::initialize(RenderContext* context) {
   bottomLogo->setZIndex(2);
   m_bottomBrandLogo = bottomLogo.get();
   m_root.addChild(std::move(bottomLogo));
+
+  auto clockTime = std::make_unique<Label>();
+  clockTime->setFontSize(Style::scaled(m_clockTimeFontSize));
+  clockTime->setTextAlign(TextAlign::Center);
+  clockTime->setColor(colorForRole(ColorRole::OnSurface));
+  clockTime->setVisible(false);
+  m_clockTimeLabel = clockTime.get();
+  m_clockTimeLabel->setZIndex(5);
+  m_root.addChild(std::move(clockTime));
+
+  auto clockDate = std::make_unique<Label>();
+  clockDate->setFontSize(Style::scaled(m_clockDateFontSize));
+  clockDate->setTextAlign(TextAlign::Center);
+  clockDate->setColor(colorForRole(ColorRole::OnSurfaceVariant));
+  clockDate->setVisible(false);
+  m_clockDateLabel = clockDate.get();
+  m_clockDateLabel->setZIndex(5);
+  m_root.addChild(std::move(clockDate));
 
   auto formSubtitle = std::make_unique<Label>();
   formSubtitle->setFontSize(Style::fontSizeTitle());
@@ -613,6 +637,7 @@ void GreeterSurface::initialize(RenderContext* context) {
   loadSessions();
   buildSchemeNames();
   loadPreferences();
+  (void)updateClock();
   if (m_selectedScheme >= m_schemeNames.size()) {
     if (const auto fallback = findSchemeIndex("Noctalia")) {
       m_selectedScheme = *fallback;
@@ -650,7 +675,9 @@ void GreeterSurface::initialize(RenderContext* context) {
     if (m_bottomBrandLogo != nullptr && m_brandLogoTexture.id != 0) {
       m_bottomBrandLogo->setTextureId(m_brandLogoTexture.id);
       m_bottomBrandLogo->setTextureSize(m_brandLogoTexture.width, m_brandLogoTexture.height);
-      m_bottomBrandLogo->setTint(colorForRole(ColorRole::OnSurface, 0.90f));
+      // Keep the multicolor brand artwork intact. Palette tinting, especially
+      // with a light theme's dark on-surface color, crushes its colors.
+      m_bottomBrandLogo->setTint(rgba(1.0f, 1.0f, 1.0f, 1.0f));
     } else {
       kLog.warn("failed loading logo texture from {}", logoPath.string());
     }
@@ -757,6 +784,10 @@ void GreeterSurface::setOnStateChanged(std::function<void(GreeterSurface*)> call
   m_onStateChanged = std::move(callback);
 }
 
+void GreeterSurface::setOnUserSelectionRequested(std::function<bool()> callback) {
+  m_onUserSelectionRequested = std::move(callback);
+}
+
 void GreeterSurface::setOnAuthBeginRequested(std::function<bool(GreeterSurface*)> callback) {
   m_onAuthBeginRequested = std::move(callback);
 }
@@ -781,6 +812,9 @@ void GreeterSurface::mirrorStateFrom(const GreeterSurface& other) {
   }
 
   const bool schemeChanged = m_selectedScheme != other.m_selectedScheme;
+  if (m_username != other.m_username || m_passwordVisible != other.m_passwordVisible) {
+    clearPasswordInput();
+  }
 
   m_selectedUser = other.m_selectedUser;
   m_selectedSession = other.m_selectedSession;
@@ -886,15 +920,22 @@ void GreeterSurface::onPointerAxis(float x, float y, std::uint32_t axis, float a
   if (!pointerInViewport(x, y) || axisLines == 0.0f || axis != WL_POINTER_AXIS_VERTICAL_SCROLL) {
     return;
   }
-  if (!m_userMenuOpen || !pointerInUserMenuScrollArea(x, y)) {
-    return;
+  if (m_userMenuOpen && pointerInUserMenuScrollArea(x, y)) {
+    scrollUserMenu(static_cast<int>(std::round(axisLines)));
+  } else if (activeMenuScroll() != nullptr) {
+    const Box* panel = m_sessionMenuOpen ? m_sessionMenuPanel : m_schemeMenuPanel;
+    if (panel == nullptr
+        || x < panel->x()
+        || x > panel->x() + panel->width()
+        || y < panel->y()
+        || y > panel->y() + panel->height()) {
+      return;
+    }
+    m_menuScrollRemainder += axisLines;
+    const int delta = static_cast<int>(m_menuScrollRemainder);
+    m_menuScrollRemainder -= static_cast<float>(delta);
+    scrollSelectorMenu(delta);
   }
-
-  const int delta = static_cast<int>(std::round(axisLines));
-  if (delta == 0) {
-    return;
-  }
-  scrollUserMenu(delta);
 }
 
 void GreeterSurface::onKeyEvent(
@@ -1003,6 +1044,25 @@ void GreeterSurface::prepareFrame(std::uint32_t width, std::uint32_t height, boo
   }
 }
 
+bool GreeterSurface::updateClock() {
+  if (m_clockTimeLabel == nullptr || m_clockDateLabel == nullptr) {
+    return false;
+  }
+
+  const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+  const std::int64_t second = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
+  if (m_lastClockSecond.has_value() && *m_lastClockSecond == second) {
+    return false;
+  }
+  m_lastClockSecond = second;
+
+  const std::string time = m_clockEnabled ? formatLocalUnixTime(second, m_clockTimeFormat) : std::string{};
+  const std::string date = m_clockEnabled ? formatLocalUnixTime(second, m_clockDateFormat) : std::string{};
+  const bool timeChanged = m_clockTimeLabel->setText(time);
+  const bool dateChanged = m_clockDateLabel->setText(date);
+  return timeChanged || dateChanged;
+}
+
 void GreeterSurface::syncScaledTypography() {
   if (m_headerUserGlyph != nullptr) {
     m_headerUserGlyph->setGlyphSize(Style::scaled(kHeaderUserIconBase));
@@ -1017,6 +1077,8 @@ void GreeterSurface::syncScaledTypography() {
   m_sessionSelectGlyph->setGlyphSize(Style::fontSizeBody());
   m_schemeSelectLabel->setFontSize(Style::fontSizeBody());
   m_schemeSelectGlyph->setGlyphSize(Style::fontSizeBody());
+  m_clockTimeLabel->setFontSize(Style::scaled(m_clockTimeFontSize));
+  m_clockDateLabel->setFontSize(Style::scaled(m_clockDateFontSize));
   m_loginButton->setGlyphSize(Style::fontSizeTitle());
   m_backButton->setGlyphSize(Style::fontSizeTitle());
   m_statusLabel->setFontSize(Style::fontSizeCaption());
@@ -1024,6 +1086,9 @@ void GreeterSurface::syncScaledTypography() {
 
 void GreeterSurface::enterPasswordStep(std::size_t userIndex) {
   if (userIndex >= m_users.size()) {
+    return;
+  }
+  if (m_onUserSelectionRequested && !m_onUserSelectionRequested()) {
     return;
   }
   m_selectedUser = userIndex;
@@ -1037,6 +1102,7 @@ void GreeterSurface::enterPasswordStep(std::size_t userIndex) {
     m_inputDispatcher.setFocus(m_passwordField->inputArea());
   }
   refreshSelectionLabels();
+  updateStatus(m_authCancelRequested || m_sharedAuthBlocked ? kAuthCancelStatus : "", false);
   notifyStateChanged();
   commitImmediateFrame(true);
 }
@@ -1070,6 +1136,8 @@ void GreeterSurface::layoutScene(std::uint32_t width, std::uint32_t height) {
     m_wallpaper->setSize(sw, sh);
     m_wallpaper->setFillMode(m_wallpaperFillMode);
     m_wallpaper->setFillColor(m_wallpaperFillColor);
+    m_wallpaper->setBlurRadius(m_wallpaperBlur * kWallpaperMaxBlurRadius);
+    m_wallpaper->setTintColor(colorForRole(ColorRole::Surface, m_wallpaperTint));
   }
 
   m_backdrop->setPosition(ox, oy);
@@ -1097,7 +1165,7 @@ void GreeterSurface::layoutScene(std::uint32_t width, std::uint32_t height) {
       const float logoSize = Style::scaled(64.0f);
       m_bottomBrandLogo->setSize(logoSize, logoSize);
       m_bottomBrandLogo->setPosition(ox + std::round((sw - logoSize) * 0.5f), oy + sh - logoSize - Style::spaceLg());
-      m_bottomBrandLogo->setTint(colorForRole(ColorRole::OnSurface, 0.88f));
+      m_bottomBrandLogo->setTint(rgba(1.0f, 1.0f, 1.0f, 1.0f));
     }
   }
 
@@ -1278,6 +1346,7 @@ void GreeterSurface::layoutScene(std::uint32_t width, std::uint32_t height) {
   }
 
   layoutPowerButtons(ox, oy, sw, sh);
+  layoutClock(ox, oy, sw, sh, panelX, panelY, panelWidth, panelHeight);
 
   if (!m_passwordVisible && showsUserDropdown()) {
     layoutPanelUserSelector(contentLeft, contentTop, contentWidth, rowHeight);
@@ -1454,6 +1523,15 @@ void GreeterSurface::handleGreetdResponse(const GreetdResponse& response) {
   const AuthRequest expected = m_pendingReplies.front();
   m_pendingReplies.pop_front();
 
+  if (m_authCancelRequested && expected != AuthRequest::Cancel) {
+    // This reply belongs to the previous account. It must never supply a
+    // prompt or start a session for the newly displayed selection.
+    (void)resetAuthSession();
+    syncAuthInteractivity();
+    commitImmediateFrame(false);
+    return;
+  }
+
   const char* reqName = expected == AuthRequest::CreateSession ? "create_session"
       : expected == AuthRequest::PostAuthData                  ? "post_auth_data"
       : expected == AuthRequest::StartSession                  ? "start_session"
@@ -1465,6 +1543,19 @@ void GreeterSurface::handleGreetdResponse(const GreetdResponse& response) {
 
   // Cancel ack drained the queue; re-enable input it had locked.
   if (expected == AuthRequest::Cancel) {
+    if (m_authCancelRequested) {
+      if (response.type != GreetdResponseType::Success) {
+        reportGreetdTransportError(
+            response.type == GreetdResponseType::Error
+                ? response.error
+                : GreetdError{GreetdErrorType::Error, "Unexpected response while cancelling authentication"}
+        );
+        return;
+      }
+      m_authCancelRequested = false;
+      updateStatus("", false);
+      notifyStateChanged();
+    }
     if (m_onAuthEnded) {
       m_onAuthEnded(this);
     }
@@ -1509,8 +1600,8 @@ void GreeterSurface::handleAuthMessage(const GreetdAuthMessage& message) {
     if (isError) {
       clearPasswordInput();
     }
-    // Ack with an empty response to resume PAM; paint now so the message shows.
-    if (!m_greetdClient->requestPostAuthData("")) {
+    // Ack without a credential to resume PAM; paint now so the message shows.
+    if (!m_greetdClient->requestPostAuthData(std::nullopt)) {
       reportGreetdTransportError(
           m_greetdClient->lastError().value_or(GreetdError{GreetdErrorType::Error, "failed to send request"})
       );
@@ -1556,7 +1647,7 @@ void GreeterSurface::postAuthResponse(const std::string& data) {
 }
 
 void GreeterSurface::syncAuthInteractivity() {
-  const bool busy = m_greetdUnavailable || m_sharedAuthBlocked || awaitingReply();
+  const bool busy = m_greetdUnavailable || m_sharedAuthBlocked || m_authCancelRequested || awaitingReply();
   if (m_passwordField != nullptr) {
     m_passwordField->setEnabled(!busy);
   }
@@ -1576,6 +1667,7 @@ void GreeterSurface::setSharedAuthBlocked(const bool blocked) {
 
 void GreeterSurface::setGreetdUnavailable(const std::string_view reason) {
   m_greetdUnavailable = true;
+  m_authCancelRequested = false;
   m_authenticating = false;
   m_authSessionStarted = false;
   m_secretPromptWaiting = false;
@@ -1599,7 +1691,9 @@ void GreeterSurface::beginSessionStart() {
   }
 
   GreetdSessionCommand cmd;
-  greeter::SessionOption session{.name = "Shell", .command = "/bin/sh", .desktopNames = {}, .sessionType = "tty"};
+  greeter::SessionOption session{
+      .name = "Shell", .desktopId = {}, .command = "/bin/sh", .desktopNames = {}, .sessionType = "tty"
+  };
   if (!m_sessions.empty() && m_selectedSession < m_sessions.size()) {
     session = m_sessions[m_selectedSession];
   }
@@ -1646,6 +1740,28 @@ void GreeterSurface::beginSessionStart() {
   }
 
   m_pendingReplies.push_back(AuthRequest::StartSession);
+}
+
+bool GreeterSurface::cancelAuthentication() {
+  if (!m_pendingReplies.empty() && m_pendingReplies.front() == AuthRequest::StartSession) {
+    return false;
+  }
+  if (m_authCancelRequested || (!m_authSessionStarted && !awaitingReply())) {
+    return true;
+  }
+  m_authCancelRequested = true;
+  m_authenticating = false;
+  m_secretPromptWaiting = false;
+  m_hasPendingResponse = false;
+  m_pendingResponse.clear();
+  clearPasswordInput();
+  updateStatus(kAuthCancelStatus, false);
+  // IPC is lockstep. Drain the outstanding reply before sending cancel, and
+  // keep the shared owner through both that reply and the cancel ack.
+  const bool cancelled = awaitingReply() || resetAuthSession();
+  syncAuthInteractivity();
+  commitImmediateFrame(false);
+  return cancelled;
 }
 
 bool GreeterSurface::resetAuthSession() {
@@ -1905,6 +2021,8 @@ void GreeterSurface::clearWallpaperDisplay() {
   m_wallpaperPath.clear();
   m_wallpaperFillMode = WallpaperFillMode::Crop;
   m_wallpaperFillColor = rgba(0.0f, 0.0f, 0.0f, 0.0f);
+  m_wallpaperBlur = 0.0f;
+  m_wallpaperTint = 0.0f;
   m_wallpaperDirty = true;
 }
 
@@ -1923,6 +2041,8 @@ void GreeterSurface::applyConfiguredWallpaper() {
   m_wallpaperPath = wallpaper->path;
   m_wallpaperFillMode = wallpaper->fillMode;
   m_wallpaperFillColor = wallpaper->fillColor;
+  m_wallpaperBlur = wallpaper->blur;
+  m_wallpaperTint = wallpaper->tint;
   m_hasWallpaper = !m_wallpaperPath.empty() || m_wallpaperFillColor.a > 0.0f;
   m_wallpaperDirty = true;
 }
@@ -2105,6 +2225,12 @@ void GreeterSurface::loadPreferences() {
   m_hideLogo = prefs.hideLogo;
   m_powerButtonsPosition = prefs.powerButtonsPosition.value_or("bottom-right");
   m_schemeSelectorPosition = prefs.schemeSelectorPosition.value_or("top-right");
+  m_clockEnabled = prefs.clockEnabled;
+  m_clockPosition = prefs.clockPosition;
+  m_clockTimeFormat = prefs.clockTimeFormat;
+  m_clockDateFormat = prefs.clockDateFormat;
+  m_clockTimeFontSize = prefs.clockTimeFontSize;
+  m_clockDateFontSize = prefs.clockDateFontSize;
 }
 
 void GreeterSurface::savePreferences() const {
@@ -2160,6 +2286,8 @@ void GreeterSurface::toggleSessionMenu() {
     clearSchemeMenu();
   }
   m_menuHighlight = -1;
+  m_sessionMenuScroll.offset = 0;
+  m_menuScrollRemainder = 0.0f;
   requestLayout();
 }
 
@@ -2178,6 +2306,8 @@ void GreeterSurface::toggleSchemeMenu() {
     clearSessionMenu();
   }
   m_menuHighlight = -1;
+  m_schemeMenuScroll.offset = 0;
+  m_menuScrollRemainder = 0.0f;
   requestLayout();
 }
 
@@ -2267,10 +2397,13 @@ void GreeterSurface::runBackAction() {
   if (!showsUserDropdown()) {
     return;
   }
+  if (m_onUserSelectionRequested && !m_onUserSelectionRequested()) {
+    return;
+  }
   m_passwordVisible = false;
   m_passwordField->setValue("");
   m_password.clear();
-  updateStatus("", false);
+  updateStatus(m_authCancelRequested || m_sharedAuthBlocked ? kAuthCancelStatus : "", false);
   if (m_userSelectArea != nullptr) {
     m_inputDispatcher.setFocus(m_userSelectArea);
   }
@@ -2649,11 +2782,14 @@ void GreeterSurface::layoutPowerButtons(float ox, float oy, float sw, float sh) 
 
   // Determine anchor position based on config
   float y;
+  const bool sharesSchemeCorner =
+      m_schemeSelectorPosition != "hidden" && m_powerButtonsPosition == m_schemeSelectorPosition;
+  const float schemeOffset = sharesSchemeCorner ? Style::controlHeightSm() + gap : 0.0f;
   if (m_powerButtonsPosition == "top-left" || m_powerButtonsPosition == "top-right") {
-    y = oy + margin;
+    y = oy + margin + schemeOffset;
   } else {
     // Default: bottom-left or bottom-right
-    y = oy + sh - size - margin;
+    y = oy + sh - size - margin - schemeOffset;
   }
 
   const auto place = [&](Button* btn, float x) {
@@ -2700,6 +2836,134 @@ void GreeterSurface::layoutPowerButtons(float ox, float oy, float sw, float sh) 
       place(m_firmwareButton, x);
     }
   }
+}
+
+void GreeterSurface::layoutClock(
+    const float ox, const float oy, const float sw, const float sh, const float panelX, const float panelY,
+    const float panelWidth, const float panelHeight
+) {
+  if (m_renderContext == nullptr || m_clockTimeLabel == nullptr || m_clockDateLabel == nullptr) {
+    return;
+  }
+  if (!m_clockEnabled || (m_clockTimeLabel->text().empty() && m_clockDateLabel->text().empty())) {
+    m_clockTimeLabel->setVisible(false);
+    m_clockDateLabel->setVisible(false);
+    return;
+  }
+
+  m_clockTimeLabel->setVisible(!m_clockTimeLabel->text().empty());
+  m_clockDateLabel->setVisible(!m_clockDateLabel->text().empty());
+  m_clockTimeLabel->setColor(colorForRole(ColorRole::OnSurface));
+  m_clockDateLabel->setColor(colorForRole(ColorRole::OnSurfaceVariant));
+
+  const float margin = Style::spaceLg();
+  const float lineGap = Style::spaceXs();
+  const float widthLimit = std::max(1.0f, std::min(panelWidth, sw - margin * 2.0f));
+  m_clockTimeLabel->setMaxWidth(widthLimit);
+  m_clockDateLabel->setMaxWidth(widthLimit);
+  if (m_clockTimeLabel->visible()) {
+    m_clockTimeLabel->measure(*m_renderContext);
+  }
+  if (m_clockDateLabel->visible()) {
+    m_clockDateLabel->measure(*m_renderContext);
+  }
+  const float blockWidth = std::max(
+      m_clockTimeLabel->visible() ? m_clockTimeLabel->width() : 0.0f,
+      m_clockDateLabel->visible() ? m_clockDateLabel->width() : 0.0f
+  );
+
+  const auto blockHeight = [this, lineGap]() {
+    const float timeHeight = m_clockTimeLabel->visible() ? m_clockTimeLabel->height() : 0.0f;
+    const float dateHeight = m_clockDateLabel->visible() ? m_clockDateLabel->height() : 0.0f;
+    return timeHeight + dateHeight + (m_clockTimeLabel->visible() && m_clockDateLabel->visible() ? lineGap : 0.0f);
+  };
+
+  float totalHeight = blockHeight();
+  float blockX = panelX + (panelWidth - blockWidth) * 0.5f;
+  float blockY = 0.0f;
+  if (m_clockPosition == "above-panel") {
+    float minimumY = oy + margin;
+    if (m_configErrorBanner != nullptr && m_configErrorBanner->visible()) {
+      minimumY = std::max(minimumY, m_configErrorBanner->y() + m_configErrorBanner->height() + Style::spaceSm());
+    }
+    blockY = panelY - totalHeight - Style::spaceXl();
+    if (blockY < minimumY && m_clockDateLabel->visible()) {
+      m_clockDateLabel->setVisible(false);
+      totalHeight = blockHeight();
+      blockY = panelY - totalHeight - Style::spaceXl();
+    }
+    if (blockY < minimumY) {
+      m_clockTimeLabel->setVisible(false);
+      m_clockDateLabel->setVisible(false);
+      return;
+    }
+  } else if (m_clockPosition == "top-center" || m_clockPosition == "bottom-center") {
+    const bool onBottom = m_clockPosition == "bottom-center";
+    blockX = ox + (sw - blockWidth) * 0.5f;
+    if (onBottom) {
+      const float logoTop =
+          m_bottomBrandLogo != nullptr && m_bottomBrandLogo->visible() ? m_bottomBrandLogo->y() : oy + sh - margin;
+      blockY = logoTop
+          - totalHeight
+          - (m_bottomBrandLogo != nullptr && m_bottomBrandLogo->visible() ? Style::spaceSm() : 0.0f);
+      const float maximumPanelY = panelY + panelHeight + Style::spaceXl();
+      if (blockY < maximumPanelY && m_clockDateLabel->visible()) {
+        m_clockDateLabel->setVisible(false);
+        totalHeight = blockHeight();
+        blockY = logoTop
+            - totalHeight
+            - (m_bottomBrandLogo != nullptr && m_bottomBrandLogo->visible() ? Style::spaceSm() : 0.0f);
+      }
+      if (blockY < maximumPanelY) {
+        m_clockTimeLabel->setVisible(false);
+        m_clockDateLabel->setVisible(false);
+        return;
+      }
+    } else {
+      blockY = oy + margin;
+      if (m_configErrorBanner != nullptr && m_configErrorBanner->visible()) {
+        blockY = m_configErrorBanner->y() + m_configErrorBanner->height() + Style::spaceSm();
+      }
+      const float panelLimit = panelY - Style::spaceXl();
+      if (blockY + totalHeight > panelLimit && m_clockDateLabel->visible()) {
+        m_clockDateLabel->setVisible(false);
+        totalHeight = blockHeight();
+      }
+      if (blockY + totalHeight > panelLimit) {
+        m_clockTimeLabel->setVisible(false);
+        m_clockDateLabel->setVisible(false);
+        return;
+      }
+    }
+  } else {
+    const bool onRight = m_clockPosition == "top-right" || m_clockPosition == "bottom-right";
+    const bool onBottom = m_clockPosition == "bottom-left" || m_clockPosition == "bottom-right";
+    float occupied = 0.0f;
+    if (m_schemeSelectorPosition != "hidden" && m_schemeSelectorPosition == m_clockPosition) {
+      occupied += Style::controlHeightSm() + Style::spaceSm();
+    }
+    if (m_powerButtonsPosition != "hidden" && m_powerButtonsPosition == m_clockPosition) {
+      occupied += Style::controlHeight() + Style::spaceSm();
+    }
+    blockX = onRight ? ox + sw - margin - blockWidth : ox + margin;
+    blockY = onBottom ? oy + sh - margin - occupied - totalHeight : oy + margin + occupied;
+    if (blockY < oy + margin || blockY + totalHeight > oy + sh - margin) {
+      m_clockTimeLabel->setVisible(false);
+      m_clockDateLabel->setVisible(false);
+      return;
+    }
+  }
+
+  float y = blockY;
+  const auto placeCentered = [blockX, blockWidth, &y](Label* label, const float followingGap) {
+    if (label == nullptr || !label->visible()) {
+      return;
+    }
+    label->setPosition(std::round(blockX + (blockWidth - label->width()) * 0.5f), std::round(y));
+    y += label->height() + followingGap;
+  };
+  placeCentered(m_clockTimeLabel, m_clockDateLabel->visible() ? lineGap : 0.0f);
+  placeCentered(m_clockDateLabel, 0.0f);
 }
 
 void GreeterSurface::setFocusIndex(std::ptrdiff_t index) {
@@ -2775,6 +3039,9 @@ void GreeterSurface::applyMenuHighlight() {
   }
 
   const std::ptrdiff_t count = static_cast<std::ptrdiff_t>(rows->size());
+  const std::size_t totalCount = m_userMenuOpen ? m_userMenuFilteredIndices.size()
+      : m_sessionMenuOpen                       ? m_sessions.size()
+                                                : m_schemeNames.size();
   if (m_userMenuOpen) {
     const std::size_t matchCount = m_userMenuFilteredIndices.size();
     if (matchCount == 0) {
@@ -2784,8 +3051,8 @@ void GreeterSurface::applyMenuHighlight() {
     if (m_menuHighlight < 0 || static_cast<std::size_t>(m_menuHighlight) >= matchCount) {
       m_menuHighlight = static_cast<std::ptrdiff_t>(std::min(selected, matchCount - 1));
     }
-  } else if (m_menuHighlight < 0 || m_menuHighlight >= count) {
-    m_menuHighlight = std::min(static_cast<std::ptrdiff_t>(selected), count - 1);
+  } else if (m_menuHighlight < 0 || static_cast<std::size_t>(m_menuHighlight) >= totalCount) {
+    m_menuHighlight = static_cast<std::ptrdiff_t>(std::min(selected, totalCount - 1));
   }
 
   for (std::ptrdiff_t i = 0; i < count; ++i) {
@@ -2795,12 +3062,15 @@ void GreeterSurface::applyMenuHighlight() {
       continue;
     }
 
-    const std::size_t filteredIndex = m_userMenuOpen ? m_userMenuScrollOffset + index : index;
-    const bool highlighted =
-        m_userMenuOpen ? filteredIndex == static_cast<std::size_t>(m_menuHighlight) : i == m_menuHighlight;
+    const MenuScroll* scroll = activeMenuScroll();
+    const std::size_t filteredIndex = (m_userMenuOpen          ? m_userMenuScrollOffset
+                                           : scroll != nullptr ? scroll->offset
+                                                               : 0)
+        + index;
+    const bool highlighted = filteredIndex == static_cast<std::size_t>(m_menuHighlight);
     const bool isSelected = m_userMenuOpen ? (filteredIndex < m_userMenuFilteredIndices.size()
                                               && m_userMenuFilteredIndices[filteredIndex] == m_selectedUser)
-                                           : (index == selected);
+                                           : (filteredIndex == selected);
     const float borderWidth = Style::borderWidth();
     const float panelRadius = Style::scaledRadiusLg();
     const float rowCorner = m_userMenuOpen ? Style::scaledRadiusSm() : panelRadius - borderWidth;
@@ -2881,15 +3151,27 @@ void GreeterSurface::moveMenuHighlight(int delta) {
     return;
   }
 
-  std::vector<Box*>* rows = m_sessionMenuOpen ? &m_sessionMenuRows : m_schemeMenuOpen ? &m_schemeMenuRows : nullptr;
-  if (rows == nullptr || rows->empty()) {
+  MenuScroll* scroll = activeMenuScroll();
+  if (scroll == nullptr || scroll->visibleCount == 0) {
     return;
   }
-  const std::ptrdiff_t count = static_cast<std::ptrdiff_t>(rows->size());
+  const std::ptrdiff_t count =
+      static_cast<std::ptrdiff_t>(m_sessionMenuOpen ? m_sessions.size() : m_schemeNames.size());
   if (m_menuHighlight < 0) {
     m_menuHighlight = 0;
   }
   m_menuHighlight = (((m_menuHighlight + delta) % count) + count) % count;
+  const std::size_t highlight = static_cast<std::size_t>(m_menuHighlight);
+  const std::size_t previousScroll = scroll->offset;
+  if (highlight < scroll->offset) {
+    scroll->offset = highlight;
+  } else if (highlight >= scroll->offset + scroll->visibleCount) {
+    scroll->offset = highlight + 1 - scroll->visibleCount;
+  }
+  if (scroll->offset != previousScroll) {
+    requestLayout();
+    return;
+  }
   applyMenuHighlight();
   requestRedraw();
 }
@@ -2941,6 +3223,26 @@ void GreeterSurface::scrollUserMenu(int delta) {
   }
 }
 
+GreeterSurface::MenuScroll* GreeterSurface::activeMenuScroll() {
+  return m_sessionMenuOpen ? &m_sessionMenuScroll : m_schemeMenuOpen ? &m_schemeMenuScroll : nullptr;
+}
+
+void GreeterSurface::scrollSelectorMenu(int delta) {
+  MenuScroll* scroll = activeMenuScroll();
+  if (scroll == nullptr || scroll->visibleCount == 0 || delta == 0) {
+    return;
+  }
+  const std::size_t count = m_sessionMenuOpen ? m_sessions.size() : m_schemeNames.size();
+  const std::ptrdiff_t maxOffset = static_cast<std::ptrdiff_t>(count - scroll->visibleCount);
+  const std::size_t offset = static_cast<std::size_t>(
+      std::clamp(static_cast<std::ptrdiff_t>(scroll->offset) + delta, std::ptrdiff_t{0}, maxOffset)
+  );
+  if (offset != scroll->offset) {
+    scroll->offset = offset;
+    requestLayout();
+  }
+}
+
 bool GreeterSurface::pointerInUserMenuScrollArea(float x, float y) const {
   const auto inRect = [x, y](const Node* node) {
     if (node == nullptr || !node->visible()) {
@@ -2969,7 +3271,7 @@ void GreeterSurface::activateMenuHighlight() {
 }
 
 bool GreeterSurface::handleNavigationKey(std::uint32_t sym, std::uint32_t utf32, std::uint32_t modifiers) {
-  if (m_authenticating) {
+  if (m_authenticating && !KeySymbol::isEscape(sym)) {
     return false;
   }
   const bool shift = (modifiers & KeyMod::Shift) != 0;
@@ -3118,6 +3420,7 @@ void GreeterSurface::clearUserMenuRows() {
     (void)m_root.removeChild(icon);
   }
   for (auto* area : m_userMenuAreas) {
+    m_inputDispatcher.invalidatePointersFor(area);
     (void)m_root.removeChild(area);
   }
   for (auto* row : m_userMenuRows) {
@@ -3130,11 +3433,11 @@ void GreeterSurface::clearUserMenuRows() {
 }
 
 void GreeterSurface::clearUserMenu() {
-  m_inputDispatcher.invalidateTransientPointers();
   clearUserMenuRows();
   m_userMenuSearchQuery.clear();
   m_userMenuScrollOffset = 0;
   if (m_userMenuSearchField != nullptr) {
+    m_inputDispatcher.invalidatePointersFor(m_userMenuSearchField);
     m_userMenuSearchField->setValue("");
     m_userMenuSearchField->setVisible(false);
   }
@@ -3142,7 +3445,6 @@ void GreeterSurface::clearUserMenu() {
 }
 
 void GreeterSurface::clearSessionMenu() {
-  m_inputDispatcher.invalidateTransientPointers();
   if (m_sessionMenuPanel != nullptr) {
     (void)m_root.removeChild(m_sessionMenuPanel);
     m_sessionMenuPanel = nullptr;
@@ -3151,6 +3453,7 @@ void GreeterSurface::clearSessionMenu() {
     (void)m_root.removeChild(label);
   }
   for (auto* area : m_sessionMenuAreas) {
+    m_inputDispatcher.invalidatePointersFor(area);
     (void)m_root.removeChild(area);
   }
   for (auto* row : m_sessionMenuRows) {
@@ -3159,10 +3462,14 @@ void GreeterSurface::clearSessionMenu() {
   m_sessionMenuLabels.clear();
   m_sessionMenuAreas.clear();
   m_sessionMenuRows.clear();
+  if (!m_sessionMenuOpen && m_sessionMenuScroll.bar != nullptr) {
+    m_inputDispatcher.invalidatePointersFor(m_sessionMenuScroll.bar);
+    (void)m_root.removeChild(m_sessionMenuScroll.bar);
+    m_sessionMenuScroll = {};
+  }
 }
 
 void GreeterSurface::clearSchemeMenu() {
-  m_inputDispatcher.invalidateTransientPointers();
   if (m_schemeMenuPanel != nullptr) {
     (void)m_root.removeChild(m_schemeMenuPanel);
     m_schemeMenuPanel = nullptr;
@@ -3171,6 +3478,7 @@ void GreeterSurface::clearSchemeMenu() {
     (void)m_root.removeChild(label);
   }
   for (auto* area : m_schemeMenuAreas) {
+    m_inputDispatcher.invalidatePointersFor(area);
     (void)m_root.removeChild(area);
   }
   for (auto* row : m_schemeMenuRows) {
@@ -3179,6 +3487,11 @@ void GreeterSurface::clearSchemeMenu() {
   m_schemeMenuLabels.clear();
   m_schemeMenuAreas.clear();
   m_schemeMenuRows.clear();
+  if (!m_schemeMenuOpen && m_schemeMenuScroll.bar != nullptr) {
+    m_inputDispatcher.invalidatePointersFor(m_schemeMenuScroll.bar);
+    (void)m_root.removeChild(m_schemeMenuScroll.bar);
+    m_schemeMenuScroll = {};
+  }
 }
 
 bool GreeterSurface::handleUserMenuSearchKey(std::uint32_t sym, bool preedit) {
@@ -3419,52 +3732,61 @@ void GreeterSurface::rebuildUserMenu() {
 void GreeterSurface::buildMenu(
     const std::vector<std::string>& names, std::size_t selected, Box* anchor, bool upward, bool rightAlign, int zBase,
     Box*& panelOut, std::vector<Box*>& rows, std::vector<Label*>& labels, std::vector<InputArea*>& areas,
-    std::function<void(std::size_t)> onSelect
+    MenuScroll& scroll, std::function<void(std::size_t)> onSelect
 ) {
   const std::size_t count = names.size();
   if (anchor == nullptr || count == 0) {
     return;
   }
-  (void)selected;
 
   const float rowH = Style::controlHeightSm();
-  const float anchorX = anchor->x();
-  const float anchorW = anchor->width();
-  const float h = rowH * static_cast<float>(count);
-
-  // Create and measure the labels first so the panel can be widened to fit the
-  // longest entry (session/scheme names are often wider than the selector).
-  float contentW = anchorW;
-  for (std::size_t i = 0; i < count; ++i) {
-    auto label = std::make_unique<Label>();
-    auto* labelPtr = label.get();
-    labelPtr->setText(names[i]);
-    labelPtr->setFontSize(Style::fontSizeBody());
-    labelPtr->setColor(colorForRole(ColorRole::OnSurface));
-    labelPtr->setZIndex(zBase + 2);
-    m_root.addChild(std::move(label));
-    labelPtr->measure(*m_renderContext);
-    contentW = std::max(contentW, labelPtr->width() + 2.0f * Style::spaceMd());
-    labels.push_back(labelPtr);
-  }
-
-  // Fit the content, but stay within the screen and never narrower than the
-  // selector.
-  const float screenW = m_root.width();
-  const float maxW = std::max(anchorW, screenW - 2.0f * Style::spaceLg());
-  const float w = std::min(contentW, maxW);
-  const float maxX = std::max(Style::spaceLg(), screenW - Style::spaceLg() - w);
-  float x = rightAlign ? (anchorX + anchorW - w) : anchorX;
-  x = std::clamp(x, Style::spaceLg(), maxX);
-
   const float borderWidth = Style::borderWidth();
-  const float panelH = h + 2.0f * borderWidth;
-  const float y =
-      upward ? (anchor->y() - panelH - Style::spaceXs()) : (anchor->y() + anchor->height() + Style::spaceXs());
+  const float margin = Style::spaceLg();
+  const float screenX = m_outputViewportActive ? m_viewportX : 0.0f;
+  const float screenY = m_outputViewportActive ? m_viewportY : 0.0f;
+  const float screenW = m_outputViewportActive ? m_viewportWidth : m_root.width();
+  const float screenH = m_outputViewportActive ? m_viewportHeight : m_root.height();
+  const float top = screenY + margin;
+  const float bottom = screenY + screenH - margin;
+  const float above = std::max(0.0f, anchor->y() - Style::spaceXs() - top);
+  const float below = std::max(0.0f, bottom - anchor->y() - anchor->height() - Style::spaceXs());
+  const float desiredH = rowH * static_cast<float>(std::min(count, kSelectorMenuMaxVisibleRows)) + 2.0f * borderWidth;
+  if (desiredH > (upward ? above : below) && (upward ? below : above) > (upward ? above : below)) {
+    upward = !upward;
+  }
+  const float availableH = upward ? above : below;
+  const std::size_t availableRows =
+      static_cast<std::size_t>(std::max(1.0f, std::floor((availableH - 2.0f * borderWidth) / rowH)));
+  scroll.visibleCount = std::min({count, kSelectorMenuMaxVisibleRows, availableRows});
+  const std::size_t maxOffset = count - scroll.visibleCount;
+  if (m_menuHighlight < 0) {
+    m_menuHighlight = static_cast<std::ptrdiff_t>(std::min(selected, count - 1));
+    const std::size_t highlight = static_cast<std::size_t>(m_menuHighlight);
+    scroll.offset = highlight >= scroll.visibleCount ? highlight + 1 - scroll.visibleCount : 0;
+  }
+  scroll.offset = std::min(scroll.offset, maxOffset);
+
+  const float gutter = maxOffset > 0 ? (Style::scrollbarWidth + Style::scrollbarGap) * Style::uiScale() : 0.0f;
+  float contentW = anchor->width();
+  for (const auto& name : names) {
+    const float textW = m_renderContext->measureText(name, Style::fontSizeBody()).width;
+    contentW = std::max(contentW, textW + 2.0f * Style::spaceMd() + gutter + 2.0f * borderWidth);
+  }
+  const float w = std::min(contentW, std::max(1.0f, screenW - 2.0f * margin));
+  const float minX = screenX + margin;
+  const float maxX = std::max(minX, screenX + screenW - margin - w);
+  const float x = std::clamp(rightAlign ? anchor->x() + anchor->width() - w : anchor->x(), minX, maxX);
+  const float listH = rowH * static_cast<float>(scroll.visibleCount);
+  const float panelH = listH + 2.0f * borderWidth;
+  const float y = std::clamp(
+      upward ? anchor->y() - panelH - Style::spaceXs() : anchor->y() + anchor->height() + Style::spaceXs(), top,
+      std::max(top, bottom - panelH)
+  );
 
   auto panel = std::make_unique<Box>();
   panelOut = panel.get();
   panelOut->setZIndex(zBase);
+  panelOut->setHitTestVisible(false);
   m_root.addChild(std::move(panel));
   panelOut->setPosition(x, y);
   panelOut->setSize(w, panelH);
@@ -3480,11 +3802,11 @@ void GreeterSurface::buildMenu(
   );
 
   const float panelRadius = Style::scaledRadiusLg();
-
-  for (std::size_t i = 0; i < count; ++i) {
+  for (std::size_t visibleIndex = 0; visibleIndex < scroll.visibleCount; ++visibleIndex) {
+    const std::size_t i = scroll.offset + visibleIndex;
     const float rowX = x + borderWidth;
-    const float rowY = y + borderWidth + rowH * static_cast<float>(i);
-    const float rowW = w - 2.0f * borderWidth;
+    const float rowY = y + borderWidth + rowH * static_cast<float>(visibleIndex);
+    const float rowW = w - 2.0f * borderWidth - gutter;
 
     auto row = std::make_unique<Box>();
     auto* rowPtr = row.get();
@@ -3493,14 +3815,13 @@ void GreeterSurface::buildMenu(
     rowPtr->setSize(rowW, rowH);
 
     Radii rowRadius(0.0f);
-    if (count == 1) {
+    if (scroll.visibleCount == 1) {
       rowRadius = Radii(panelRadius - borderWidth);
-    } else if (i == 0) {
+    } else if (visibleIndex == 0) {
       rowRadius = Radii(panelRadius - borderWidth, panelRadius - borderWidth, 0.0f, 0.0f);
-    } else if (i == count - 1) {
+    } else if (visibleIndex == scroll.visibleCount - 1) {
       rowRadius = Radii(0.0f, 0.0f, panelRadius - borderWidth, panelRadius - borderWidth);
     }
-
     rowPtr->setStyle(
         RoundedRectStyle{
             .fill = colorForRole(ColorRole::SurfaceVariant),
@@ -3511,8 +3832,18 @@ void GreeterSurface::buildMenu(
     m_root.addChild(std::move(row));
     rows.push_back(rowPtr);
 
-    Label* labelPtr = labels[i];
+    auto label = std::make_unique<Label>();
+    auto* labelPtr = label.get();
+    labelPtr->setText(names[i]);
+    labelPtr->setFontSize(Style::fontSizeBody());
+    labelPtr->setColor(colorForRole(ColorRole::OnSurface));
+    labelPtr->setMaxLines(1);
+    labelPtr->setMaxWidth(std::max(1.0f, rowW - 2.0f * Style::spaceMd()));
+    labelPtr->setZIndex(zBase + 2);
+    m_root.addChild(std::move(label));
+    labelPtr->measure(*m_renderContext);
     labelPtr->setPosition(rowX + Style::spaceMd(), rowY + std::round((rowH - labelPtr->height()) * 0.5f));
+    labels.push_back(labelPtr);
 
     auto area = std::make_unique<InputArea>();
     auto* areaPtr = area.get();
@@ -3524,15 +3855,35 @@ void GreeterSurface::buildMenu(
       requestRedraw();
     });
     areaPtr->setOnClick([onSelect, i](const InputArea::PointerData& data) {
-      if (data.button != BTN_LEFT) {
-        return;
+      if (data.button == BTN_LEFT) {
+        onSelect(i);
       }
-      onSelect(i);
     });
     m_root.addChild(std::move(area));
     areaPtr->setPosition(rowX, rowY);
     areaPtr->setSize(rowW, rowH);
     areas.push_back(areaPtr);
+  }
+
+  if (maxOffset > 0 && scroll.bar == nullptr) {
+    auto bar = std::make_unique<Scrollbar>();
+    scroll.bar = bar.get();
+    scroll.bar->setZIndex(zBase + 4);
+    m_root.addChild(std::move(bar));
+  }
+  if (scroll.bar != nullptr) {
+    scroll.bar->setContentScale(Style::uiScale());
+    scroll.bar->setTrackInset(std::min(panelRadius, listH * 0.25f));
+    scroll.bar->setPosition(x + w - borderWidth - Style::scrollbarWidth * Style::uiScale(), y + borderWidth);
+    scroll.bar->setSize(Style::scrollbarWidth * Style::uiScale(), listH);
+    scroll.bar->setOnScrollChanged([this, &scroll, rowH, maxOffset](float offset) {
+      const std::size_t rowOffset = std::min(maxOffset, static_cast<std::size_t>(std::round(offset / rowH)));
+      if (rowOffset != scroll.offset) {
+        scroll.offset = rowOffset;
+        requestLayout();
+      }
+    });
+    scroll.bar->update(listH, rowH * static_cast<float>(count), rowH * static_cast<float>(scroll.offset));
   }
 }
 
@@ -3549,7 +3900,7 @@ void GreeterSurface::rebuildSessionMenu() {
   buildMenu(
       names, m_selectedSession, m_sessionSelectBox, /*upward=*/false,
       /*rightAlign=*/false, /*zBase=*/50, m_sessionMenuPanel, m_sessionMenuRows, m_sessionMenuLabels,
-      m_sessionMenuAreas, [this](std::size_t i) { selectSession(i); }
+      m_sessionMenuAreas, m_sessionMenuScroll, [this](std::size_t i) { selectSession(i); }
   );
 }
 
@@ -3564,6 +3915,6 @@ void GreeterSurface::rebuildSchemeMenu() {
       m_schemeNames, m_selectedScheme, m_schemeSelectBox,
       /*upward=*/upward,
       /*rightAlign=*/true, /*zBase=*/60, m_schemeMenuPanel, m_schemeMenuRows, m_schemeMenuLabels, m_schemeMenuAreas,
-      [this](std::size_t i) { selectScheme(i); }
+      m_schemeMenuScroll, [this](std::size_t i) { selectScheme(i); }
   );
 }

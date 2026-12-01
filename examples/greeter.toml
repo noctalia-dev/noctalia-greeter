@@ -12,7 +12,7 @@
 # Docs: https://docs.noctalia.dev/greeter/configuration/
 
 [session]
-# Session Name from `noctalia-greeter sessions` (picker label, not .desktop id).
+# Session Name from `noctalia-greeter sessions` (picker label) or its .desktop filename.
 default = "niri"
 
 [user]
@@ -62,24 +62,50 @@ on_hover = "#0e0e43"
 [appearance.wallpaper]
 # Applied independently of scheme/palette selection.
 # Absolute path, or color:#RRGGBB.
+# JPEG XL (.jxl) wallpapers are supported.
 # fill_mode: center | crop | fit | stretch | repeat | span
 # span projects one image across the logical multi-monitor layout; with one pinned output it behaves like crop.
 path = "/var/lib/noctalia-greeter/wallpaper.webp"
 fill_mode = "crop"
 # May also be used without path for a solid background.
 # fill_color = "#070722"
+# Background effects, 0.0 (off, default) to 1.0. tint uses the active scheme's surface color.
+# blur = 0.75
+# tint = 0.4
 
 # Optional per-connector wallpapers (overrides [appearance.wallpaper] for that output):
 # [appearance.wallpapers.DP-1]
 # path = "/var/lib/noctalia-greeter/wallpaper-DP-1.webp"
 # fill_mode = "crop"
 
+[clock]
+# Show the clock (default true). The default position centers it above the login panel.
+enabled = true
+# above-panel (default), top-left, top-center, top-right, bottom-left, bottom-center, or bottom-right.
+# Corner occupants stack inward without overlapping: scheme selector, power buttons, then clock.
+# bottom-center uses the logo slot when hide_logo is true, or stacks above a visible logo.
+position = "above-panel"
+# Noctalia-compatible bare strftime or C++ chrono formats. Empty hides that line.
+time_format = "{:%H:%M}"
+# Locale-preferred date, matching Noctalia's default.
+# Uses the inherited time locale, then system locale files, then en_US.UTF-8 (if installed).
+date_format = "%A, %x"
+# Font sizes in logical pixels before UI scaling; positive integers or decimals.
+time_font_size = 48
+date_font_size = 14
+
 [output]
+# Use layout, transforms, and scales from sync.toml when not declared here (default true).
+# Set false to use independent display settings while keeping appearance sync.
+# For automatic layout/scaling, also omit layout, scales, and scale below.
+use_synced_settings = true
 # Pin the greeter to one connector or stable EDID identifier; omit to mirror on every monitor.
 # List both with: noctalia-greeter outputs --details
 name = "DP-2"
 # name = "Acer Technologies XV242Y TL1EE0018521"
-# Multi-monitor positions (logical pixels). Overrides Sync layout in sync.toml when set.
+# Multi-monitor positions (logical pixels). Connector names or stable identifiers; use semicolons when identifiers
+# contain spaces. Outputs omitted from the mapping are appended to the right with automatic scale.
+# Overrides Sync layout in sync.toml when set.
 layout = "DP-1:0,0; DP-2:2560,0"
 # Preferred DRM mode size in pixels (both required if set).
 width = 5120
@@ -88,10 +114,11 @@ height = 2160
 refresh_rate = 120
 # Or configure different rates per output (use one form or the other).
 # refresh_rate = "DP-1:120; HDMI-A-1:60"
-# Per-connector DRM transform. Overrides Sync transforms in sync.toml when set.
+# Per-output DRM transform by connector or stable identifier. Overrides Sync transforms in sync.toml when set.
 # Tokens: normal/0/none, 90, 180, 270, flipped, flipped-90, flipped-180, flipped-270
 transforms = "DP-1:normal; DP-2:normal"
-# Per-connector scale matching the session (logical layout coords). Overrides Sync scales when set.
+# Per-output scale by connector or stable identifier, matching the session's logical layout coordinates.
+# Overrides Sync scales when set.
 # Distinct from global `scale` below, which forces one scale on every output.
 scales = "DP-1:1; DP-2:1"
 # Manual UI scale for all outputs; omit or invalid -> per-output scales, else auto from display geometry.
@@ -107,6 +134,13 @@ theme = "Adwaita"
 size = 24
 # Colon-separated search path when the theme is not under the default icon dirs.
 path = "/usr/share/icons"
+
+[pointer]
+# Acceleration profile: "flat" (default) or "adaptive".
+accel_profile = "flat"
+# Optional libinput speed: -1.0 (slowest) to 1.0 (fastest), 0.0 is neutral.
+# Omit to leave the device's speed unchanged.
+# accel_speed = 0.0
 
 [keyboard]
 # Comma-separated for multiple layouts.

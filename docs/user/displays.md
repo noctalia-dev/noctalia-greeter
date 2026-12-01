@@ -17,6 +17,7 @@ and project flake modules.
 - [Match the desktop output mode](#match-the-desktop-output-mode)
 - [Rotate an output](#rotate-an-output)
 - [Scale the interface](#scale-the-interface)
+- [Use automatic display settings with appearance sync](#use-automatic-display-settings-with-appearance-sync)
 - [Blank displays when idle](#blank-displays-when-idle)
 - [Apply changes](#apply-changes)
 
@@ -31,13 +32,24 @@ noctalia-greeter outputs --details
 The first column is the connector name, such as `DP-1` or `HDMI-A-1`. When the
 display exposes EDID identity data, the second column is a stable identifier
 made from its manufacturer, model, and serial number. Either value can be used
-for `[output].name`. Layout, transform, scale, and per-output wallpaper entries
-continue to use connector names.
+for `[output].name` and for entries in `layout`, `transforms`, and `scales`.
+Per-output wallpaper entries continue to use connector names.
 
 ## Choose which monitors show the greeter
 
 By default, the greeter shows the same login interface on every connected
 monitor. Each display uses its own resolution and scale.
+
+If a connected display has no usable mode yet (for example, while a dock or
+adapter initializes), the compositor skips it and keeps the other selected
+displays available. It retries when the backend reports an output change with
+a usable mode.
+
+On laptops, the compositor follows the libinput lid switch. While the lid is
+closed and an external display can be enabled, internal `eDP-*` and `LVDS-*`
+outputs are disabled and removed from the greeter layout. They return when the
+lid opens or the last usable external display disappears. An explicit
+`[output].name` pin takes precedence over automatic lid handling.
 
 To show it on only one monitor, pin that connector:
 
@@ -74,9 +86,20 @@ scales = "DP-1:1; DP-2:1"
 
 `layout` coordinates are logical pixels. Use matching per-output `scales` so
 the configured edges remain adjacent and the pointer can move naturally
-between monitors. When `layout` is set but a connector has no matching scale,
-that connector uses scale `1.0` instead of automatic DPI scaling. A global
-`scale` setting overrides all per-output scales.
+between monitors. Entries may use connector names or stable identifiers. Use
+semicolons between entries when identifiers contain spaces:
+
+```toml
+[output]
+layout = "Dell Inc. DELL U2723QE ABC123:0,0; LG Electronics LG HDR 4K XYZ789:2560,0"
+scales = "Dell Inc. DELL U2723QE ABC123:1.25; LG Electronics LG HDR 4K XYZ789:1.5"
+```
+
+When a configured layout entry has no matching scale, that output uses scale
+`1.0` to preserve its recorded logical coordinates. Connected outputs omitted
+from the layout are placed after the rightmost configured output and retain
+automatic DPI scaling. A global `scale` setting overrides all per-output
+scales.
 
 Noctalia can copy layout, transform, and effective scale values from the
 desktop session through xdg-output. It records a layout only when multiple
@@ -161,8 +184,8 @@ results match. Automatic scale is capped at `2`.
 Scale is resolved independently for each output in this order:
 
 1. Global `[output].scale` in `greeter.toml`
-2. A connector entry in `[output].scales` from `greeter.toml`, then `sync.toml`
-3. Scale `1.0` when `[output].layout` applies but the connector has no scale
+2. A connector or stable-identifier entry in `[output].scales` from `greeter.toml`, then `sync.toml` when `[output].use_synced_settings` is `true` (the default)
+3. Scale `1.0` when the output has a matching `[output].layout` entry but no scale
 4. Automatic scale from display geometry
 
 Set different scales per connector:
@@ -187,6 +210,34 @@ scaling.
 These settings affect only the greeter session. They do not configure scaling
 inside the desktop session, although Noctalia Sync can copy the desktop's
 effective per-output scales to keep synchronized layouts valid.
+
+## Use automatic display settings with appearance sync
+
+If you connect different monitors to the same connector, or switch a monitor
+between resolution modes, a previously synced scale may no longer be suitable.
+To use the greeter's display defaults while continuing to sync its appearance,
+set this in `greeter.toml`:
+
+```toml
+[output]
+use_synced_settings = false
+```
+
+The option defaults to `true`. With `false`, the greeter ignores the synced
+`layout`, `transforms`, and `scales` in `sync.toml`. Output settings declared
+in `greeter.toml` still apply, including a pinned monitor, mode overrides,
+manual scales, and rotation.
+
+For automatic layout and scaling, omit `layout`, `scales`, and `scale` from
+`greeter.toml`. Outputs are then arranged from left to right and scaled from
+their current display geometry. A declarative layout without a matching scale
+still uses scale `1.0`, as described above; synced layout and scale are ignored
+together because the layout positions were recorded in logical pixels.
+
+Sync continues to update appearance and store output metadata in `sync.toml`.
+The option controls whether the greeter uses that metadata, so it also applies
+to previously saved settings and later sync operations. Wallpaper and palette
+syncing continue normally. Restart greetd after changing the option.
 
 ## Blank displays when idle
 

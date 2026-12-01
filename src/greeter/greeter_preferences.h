@@ -37,6 +37,13 @@ namespace greeter {
     // UI element positioning: "hidden", "bottom-left", "bottom-right", "top-left", "top-right"
     std::optional<std::string> powerButtonsPosition;
     std::optional<std::string> schemeSelectorPosition;
+    bool clockEnabled = true;
+    std::string clockPosition = "above-panel";
+    std::string clockTimeFormat = "{:%H:%M}";
+    std::string clockDateFormat = "%A, %x";
+    // Font sizes in logical pixels before UI scaling.
+    float clockTimeFontSize = 48.0f;
+    float clockDateFontSize = 14.0f;
   };
 
   [[nodiscard]] std::filesystem::path greeterConfPath();

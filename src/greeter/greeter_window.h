@@ -63,6 +63,7 @@ private:
   void acknowledgeConfigure(std::uint32_t width, std::uint32_t height, std::uint32_t serial);
   bool ensureRenderTarget();
   void paintFrame();
+  [[nodiscard]] bool needsRedraw() const noexcept;
   void requestNextFrame();
 
   WaylandClient& m_client;

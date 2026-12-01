@@ -1,5 +1,6 @@
 #include "greeter/greeter_sessions.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
@@ -185,6 +186,7 @@ namespace {
       sessions.push_back(
           greeter::SessionOption{
               .name = name,
+              .desktopId = entry.path().stem().string(),
               .command = exec,
               .desktopNames = desktopNames,
               .sessionType = std::string(sessionType),
@@ -212,9 +214,16 @@ namespace greeter {
 
     if (sessions.empty()) {
       sessions.push_back(
-          SessionOption{.name = "Shell", .command = "/bin/sh", .desktopNames = {}, .sessionType = "tty"}
+          SessionOption{
+              .name = "Shell", .desktopId = {}, .command = "/bin/sh", .desktopNames = {}, .sessionType = "tty"
+          }
       );
     }
+
+    std::ranges::sort(sessions, [](const SessionOption& a, const SessionOption& b) {
+      return sessionNameKey(a.name) < sessionNameKey(b.name);
+    });
+
     return sessions;
   }
 
@@ -224,6 +233,11 @@ namespace greeter {
     }
     for (std::size_t i = 0; i < sessions.size(); ++i) {
       if (equalsIgnoreCase(sessions[i].name, name)) {
+        return i;
+      }
+    }
+    for (std::size_t i = 0; i < sessions.size(); ++i) {
+      if (!sessions[i].desktopId.empty() && equalsIgnoreCase(sessions[i].desktopId, name)) {
         return i;
       }
     }

@@ -19,6 +19,9 @@ namespace greeter::config {
     std::optional<std::string> path;
     std::optional<std::string> fillMode;
     std::optional<std::string> fillColor;
+    // Background effect intensities in [0, 1]; 0 disables.
+    std::optional<float> blur;
+    std::optional<float> tint;
   };
 
   // Declarative Synced appearance under [appearance] in greeter.toml.
@@ -54,6 +57,8 @@ namespace greeter::config {
     GreeterTomlAppearance appearance;
 
     std::optional<std::string> outputName;
+    // Defaults to true; false uses only declarative output settings and compositor defaults.
+    std::optional<bool> outputUseSyncedSettings;
     std::optional<std::string> outputLayout;
     std::optional<float> outputScale;
     std::optional<int> outputModeWidth;
@@ -70,6 +75,9 @@ namespace greeter::config {
     std::optional<int> cursorSize;
     std::optional<std::string> cursorPath;
 
+    std::optional<std::string> pointerAccelProfile;
+    std::optional<double> pointerAccelSpeed;
+
     std::optional<std::string> keyboardLayout;
     std::optional<std::string> keyboardVariant;
     std::optional<std::string> keyboardOptions;
@@ -77,6 +85,13 @@ namespace greeter::config {
 
     std::optional<bool> authAllowEmptyPassword;
     std::optional<int> authRequestTimeoutSec;
+
+    std::optional<bool> clockEnabled;
+    std::optional<std::string> clockPosition;
+    std::optional<std::string> clockTimeFormat;
+    std::optional<std::string> clockDateFormat;
+    std::optional<float> clockTimeFontSize;
+    std::optional<float> clockDateFontSize;
   };
 
   // Sync + UI mutable file (sync.toml). Never managed by Nix. Loses to greeter.toml.

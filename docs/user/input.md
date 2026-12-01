@@ -1,16 +1,21 @@
 ---
 title: Keyboard and cursor
-description: Configure keyboard navigation, XKB layouts, Num Lock, and cursor themes.
+description: Configure keyboard navigation, XKB layouts, Num Lock, cursor themes, and pointer sensitivity.
 sidebar:
   order: 5
 ---
 
 Noctalia Greeter supports keyboard-only navigation and lets administrators configure the keyboard layout, Num Lock state, and cursor theme used on the login screen.
 
+Power buttons activate with a single click, including when the password field
+has focus. Interface relayouts preserve a held button or scrollbar drag unless
+that control is removed or its menu is closed.
+
 - [Keyboard controls](#keyboard-controls)
 - [Keyboard layout](#keyboard-layout)
 - [Num Lock](#num-lock)
 - [Cursor theme](#cursor-theme)
+- [Pointer sensitivity](#pointer-sensitivity)
 - [NixOS](#nixos)
 
 ---
@@ -27,9 +32,23 @@ The greeter works without a mouse.
 | `Space` | Activate the focused control |
 | `Esc` | Close a menu or return from the password step to the user list |
 | `Ctrl+U` | Delete the selection or everything left of the cursor in a text field |
+| `Ctrl+Backspace` / `Ctrl+Delete` | Delete word-wise in a text field. In the password field, delete everything left or right of the cursor so the masked text does not reveal spaces |
+| `Ctrl+←` / `Ctrl+→` | Move the cursor word-wise in a text field. In the password field, jump to the start or end |
 | `F3` | Open the session picker |
 | `F7` | Open the color scheme picker |
 | `Ctrl+Alt+F1`–`F12` | Switch to a virtual terminal (TTY) |
+
+Returning to the user list with Back or `Esc` cancels the active login,
+including an attempt started on another monitor. Choosing another account
+clears entered passwords across all monitors. Password entry stays disabled
+until the previous attempt has been cancelled; a busy PAM device may take time to return its
+pending reply. Once the desktop session handoff has started, account changes
+are blocked until it finishes.
+
+Long session and color scheme menus stay within the screen and show a scrollbar
+when their entries do not fit. Scroll with the mouse wheel over the menu, drag
+the scrollbar thumb, or click its track. Using `↑` / `↓` automatically scrolls
+the menu to keep the highlighted item visible.
 
 ---
 
@@ -146,6 +165,8 @@ size = 24
 path = "/usr/share/icons"
 ```
 
+If the path contains no cursor theme (no `<path>/*/cursors` directory, for any theme name), the greeter also tries `<path>/share/icons`, so a package or prefix root (such as a Nix store path) works too. If neither contains any cursor theme, an error is logged and the path is used as given. A colon-separated list of directories is used as is, without this check.
+
 The path must be readable by the greetd session user. A cursor theme installed only in your personal home directory is normally unavailable to the greeter.
 
 If the named theme cannot be loaded, wlroots uses its built-in fallback. That
@@ -162,6 +183,33 @@ command = "env XCURSOR_THEME=Adwaita XCURSOR_SIZE=24 /usr/bin/noctalia-greeter-s
 ```
 
 Add `XCURSOR_PATH` when the theme is not in the default search path.
+
+---
+
+## Pointer sensitivity
+
+Set pointer acceleration and speed in `greeter.toml`:
+
+```toml
+[pointer]
+accel_profile = "adaptive"
+accel_speed = 0.3
+```
+
+`accel_profile` accepts `flat` (the existing default) or `adaptive`. Flat scales
+movement by a constant factor; adaptive acceleration changes with movement speed.
+`accel_speed` accepts numbers from `-1.0` (slowest) to `1.0` (fastest), with
+`0.0` selecting the device's neutral speed. Omitting it leaves the libinput
+speed unchanged. Set the same profile and speed as your desktop to match its
+pointer behavior.
+
+The settings apply to libinput mice, trackballs, and touchpads that support
+acceleration, including devices connected after startup. Unsupported settings
+are logged and leave that device's setting unchanged; an unsupported profile
+does not prevent applying a supported speed. Invalid values are ignored with
+a warning. Restart the greeter session after editing the configuration.
+
+These settings belong in `greeter.toml`; appearance Sync does not change them.
 
 ---
 
@@ -184,6 +232,10 @@ services.displayManager.noctalia-greeter = {
 
   settings = {
     cursor.size = 24;
+    pointer = {
+      accel_profile = "adaptive";
+      accel_speed = 0.3;
+    };
     keyboard = {
       layout = "us,cz";
       options = "grp:alt_shift_toggle";
@@ -195,18 +247,17 @@ services.displayManager.noctalia-greeter = {
 
 ### Project flake module
 
-The project flake module provides a `cursorTheme.package` convenience option. It fills `cursor.path`, while other cursor values like `theme` and `size` go under `settings.cursor`:
+Configure the greeter through `settings`:
 
 ```nix
 services.displayManager.noctalia-greeter = {
   enable = true;
 
-  cursorTheme.package = pkgs.bibata-cursors;
-
   settings = {
     cursor = {
       theme = "Bibata-Modern-Ice";
       size = 24;
+      path = pkgs.bibata-cursors;
     };
     keyboard = {
       layout = "us,cz";

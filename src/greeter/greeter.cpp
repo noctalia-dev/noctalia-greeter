@@ -155,6 +155,12 @@ int Greeter::run(WaylandClient& client, const std::atomic<bool>& shutdownRequest
   while (!m_exitRequested && !shutdownRequested.load(std::memory_order_relaxed)) {
     client.repeatTick();
 
+    for (auto& view : m_views) {
+      if (view.surface->updateClock()) {
+        view.surface->requestLayout();
+      }
+    }
+
     if (client.flush() < 0) {
       kLog.error("Wayland flush failed");
       return 1;
@@ -162,7 +168,12 @@ int Greeter::run(WaylandClient& client, const std::atomic<bool>& shutdownRequest
 
     const int repeatMs = client.repeatPollTimeoutMs();
     const int requestMs = m_greetdClient.requestPollTimeoutMs();
-    const int timeoutMs = repeatMs < 0 ? requestMs : requestMs < 0 ? repeatMs : std::min(repeatMs, requestMs);
+    const int eventTimeoutMs = repeatMs < 0 ? requestMs : requestMs < 0 ? repeatMs : std::min(repeatMs, requestMs);
+    const auto wallNow = std::chrono::system_clock::now().time_since_epoch();
+    const auto wallMilliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(wallNow).count();
+    const auto currentSecondRemainder = (wallMilliseconds % 1000 + 1000) % 1000;
+    const int clockTimeoutMs = 1000 - static_cast<int>(currentSecondRemainder);
+    const int timeoutMs = eventTimeoutMs < 0 ? clockTimeoutMs : std::min(eventTimeoutMs, clockTimeoutMs);
 
     while (wl_display_prepare_read(display) != 0) {
       if (wl_display_dispatch_pending(display) < 0) {
@@ -301,6 +312,9 @@ void Greeter::syncOutputWindows() {
     view.surface->setGreetdClient(&m_greetdClient);
     view.surface->setOnExitRequested([this]() { m_exitRequested = true; });
     view.surface->setOnStateChanged([this](GreeterSurface* source) { syncStateFrom(source); });
+    view.surface->setOnUserSelectionRequested([this]() {
+      return m_authSurface == nullptr || m_authSurface->cancelAuthentication();
+    });
     view.surface->setOnAuthBeginRequested([this](GreeterSurface* source) { return claimAuthSurface(source); });
     view.surface->setOnAuthEnded([this](GreeterSurface* source) { releaseAuthSurface(source); });
     view.surface->setOnGreetdTransportError([this](const GreetdError& error) { onGreetdTransportError(error); });

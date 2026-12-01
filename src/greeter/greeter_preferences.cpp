@@ -5,6 +5,7 @@
 #include "greeter/greeter_config_store.h"
 #include "greeter/privileged_state_paths.h"
 
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
@@ -14,6 +15,7 @@
 #include <filesystem>
 #include <optional>
 #include <pwd.h>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
@@ -37,6 +39,34 @@ namespace {
       --end;
     }
     return std::string(value.substr(begin, end - begin));
+  }
+
+  template <typename Callback> void forEachOutputMappingEntry(std::string_view raw, Callback&& callback) {
+    const bool semicolonSeparated = raw.find(';') != std::string_view::npos;
+    std::size_t begin = 0;
+    while (begin < raw.size()) {
+      while (
+          begin < raw.size()
+          && (std::isspace(static_cast<unsigned char>(raw[begin])) != 0 || (semicolonSeparated && raw[begin] == ';'))) {
+        ++begin;
+      }
+      if (begin >= raw.size()) {
+        break;
+      }
+
+      std::size_t end = begin;
+      if (semicolonSeparated) {
+        while (end < raw.size() && raw[end] != ';') {
+          ++end;
+        }
+      } else {
+        while (end < raw.size() && std::isspace(static_cast<unsigned char>(raw[end])) == 0) {
+          ++end;
+        }
+      }
+      callback(raw.substr(begin, end - begin));
+      begin = end;
+    }
   }
 
   [[nodiscard]] std::optional<greeter::GreeterOutputPlacement> parseOutputLayoutEntry(std::string_view token) {
@@ -95,33 +125,13 @@ namespace {
 
   [[nodiscard]] std::vector<greeter::GreeterOutputPlacement> parseOutputLayoutValue(std::string_view raw) {
     std::vector<greeter::GreeterOutputPlacement> placements;
-    std::string normalized;
-    normalized.reserve(raw.size());
-    for (const char ch : raw) {
-      normalized.push_back(ch == ';' ? ' ' : ch);
-    }
-
-    std::size_t begin = 0;
-    while (begin < normalized.size()) {
-      while (begin < normalized.size() && std::isspace(static_cast<unsigned char>(normalized[begin])) != 0) {
-        ++begin;
-      }
-      if (begin >= normalized.size()) {
-        break;
-      }
-
-      std::size_t end = begin;
-      while (end < normalized.size() && std::isspace(static_cast<unsigned char>(normalized[end])) == 0) {
-        ++end;
-      }
-
-      if (const auto placement = parseOutputLayoutEntry(normalized.substr(begin, end - begin))) {
+    forEachOutputMappingEntry(raw, [&placements](const std::string_view entry) {
+      if (const auto placement = parseOutputLayoutEntry(entry)) {
         placements.push_back(*placement);
       } else {
-        kLog.warn("ignoring invalid output layout entry '{}'", normalized.substr(begin, end - begin));
+        kLog.warn("ignoring invalid output layout entry '{}'", entry);
       }
-      begin = end;
-    }
+    });
 
     return placements;
   }
@@ -181,65 +191,25 @@ namespace {
 
   [[nodiscard]] std::size_t countValidOutputScaleEntries(std::string_view raw) {
     std::size_t count = 0;
-    std::string normalized;
-    normalized.reserve(raw.size());
-    for (const char ch : raw) {
-      normalized.push_back(ch == ';' ? ' ' : ch);
-    }
-
-    std::size_t begin = 0;
-    while (begin < normalized.size()) {
-      while (begin < normalized.size() && std::isspace(static_cast<unsigned char>(normalized[begin])) != 0) {
-        ++begin;
-      }
-      if (begin >= normalized.size()) {
-        break;
-      }
-
-      std::size_t end = begin;
-      while (end < normalized.size() && std::isspace(static_cast<unsigned char>(normalized[end])) == 0) {
-        ++end;
-      }
-
-      if (parseOutputScaleEntry(normalized.substr(begin, end - begin))) {
+    forEachOutputMappingEntry(raw, [&count](const std::string_view entry) {
+      if (parseOutputScaleEntry(entry)) {
         ++count;
       } else {
-        kLog.warn("ignoring invalid output scale entry '{}'", normalized.substr(begin, end - begin));
+        kLog.warn("ignoring invalid output scale entry '{}'", entry);
       }
-      begin = end;
-    }
+    });
     return count;
   }
 
   [[nodiscard]] std::size_t countValidOutputTransformEntries(std::string_view raw) {
     std::size_t count = 0;
-    std::string normalized;
-    normalized.reserve(raw.size());
-    for (const char ch : raw) {
-      normalized.push_back(ch == ';' ? ' ' : ch);
-    }
-
-    std::size_t begin = 0;
-    while (begin < normalized.size()) {
-      while (begin < normalized.size() && std::isspace(static_cast<unsigned char>(normalized[begin])) != 0) {
-        ++begin;
-      }
-      if (begin >= normalized.size()) {
-        break;
-      }
-
-      std::size_t end = begin;
-      while (end < normalized.size() && std::isspace(static_cast<unsigned char>(normalized[end])) == 0) {
-        ++end;
-      }
-
-      if (parseOutputTransformEntry(normalized.substr(begin, end - begin))) {
+    forEachOutputMappingEntry(raw, [&count](const std::string_view entry) {
+      if (parseOutputTransformEntry(entry)) {
         ++count;
       } else {
-        kLog.warn("ignoring invalid output transform entry '{}'", normalized.substr(begin, end - begin));
+        kLog.warn("ignoring invalid output transform entry '{}'", entry);
       }
-      begin = end;
-    }
+    });
 
     return count;
   }
@@ -274,12 +244,14 @@ namespace {
     greeter::config::GreeterSyncFile sync =
         hasLegacyState ? greeter::config::loadSync(legacyStatePath) : greeter::config::GreeterSyncFile{};
 
-    greeter::config::GreeterConfigFile conf = greeter::config::loadConfig(confPath);
+    const greeter::config::GreeterConfigFile conf = greeter::config::loadConfig(confPath);
+    const bool migrateOutputs = conf.outputUseSyncedSettings.value_or(true);
     const bool hasRuntime = (conf.sessionLast.has_value() && !conf.sessionLast->empty())
         || (conf.appearanceScheme.has_value() && !conf.appearanceScheme->empty())
-        || (conf.outputLayout.has_value() && !conf.outputLayout->empty())
-        || (conf.outputTransforms.has_value() && !conf.outputTransforms->empty())
-        || (conf.outputScales.has_value() && !conf.outputScales->empty());
+        || (migrateOutputs
+            && ((conf.outputLayout.has_value() && !conf.outputLayout->empty())
+                || (conf.outputTransforms.has_value() && !conf.outputTransforms->empty())
+                || (conf.outputScales.has_value() && !conf.outputScales->empty())));
     if (!hasLegacyState && !hasRuntime) {
       return;
     }
@@ -290,13 +262,13 @@ namespace {
     if (conf.appearanceScheme.has_value() && !conf.appearanceScheme->empty()) {
       sync.appearanceScheme = conf.appearanceScheme;
     }
-    if (conf.outputLayout.has_value() && !conf.outputLayout->empty()) {
+    if (migrateOutputs && conf.outputLayout.has_value() && !conf.outputLayout->empty()) {
       sync.outputLayout = conf.outputLayout;
     }
-    if (conf.outputTransforms.has_value() && !conf.outputTransforms->empty()) {
+    if (migrateOutputs && conf.outputTransforms.has_value() && !conf.outputTransforms->empty()) {
       sync.outputTransforms = conf.outputTransforms;
     }
-    if (conf.outputScales.has_value() && !conf.outputScales->empty()) {
+    if (migrateOutputs && conf.outputScales.has_value() && !conf.outputScales->empty()) {
       sync.outputScales = conf.outputScales;
     }
     if (!greeter::config::writeSync(syncPath, sync)) {
@@ -305,16 +277,8 @@ namespace {
     }
 
     if (hasRuntime) {
-      conf.sessionLast.reset();
-      conf.appearanceScheme.reset();
-      conf.outputLayout.reset();
-      conf.outputTransforms.reset();
-      conf.outputScales.reset();
-      if (!greeter::config::writeConfig(confPath, conf)) {
-        kLog.warn("migrated sync.toml but failed to strip runtime keys from {}", confPath.string());
-        return;
-      }
-      kLog.info("migrated runtime keys from greeter.toml into {}", syncPath.string());
+      // Keep declarative settings intact so they still override later Sync/UI changes.
+      kLog.info("copied legacy runtime keys from {} into {}", confPath.string(), syncPath.string());
     } else {
       kLog.info("migrated {} to {}", legacyStatePath.string(), syncPath.string());
     }
@@ -367,6 +331,9 @@ namespace greeter {
     const config::GreeterConfigFile conf = config::loadConfig(greeterConfPath());
     if (conf.outputLayout.has_value() && !conf.outputLayout->empty()) {
       return parseOutputLayoutValue(*conf.outputLayout);
+    }
+    if (!conf.outputUseSyncedSettings.value_or(true)) {
+      return {};
     }
     const config::GreeterSyncFile sync = config::loadSync(greeterSyncPath());
     if (!sync.outputLayout.has_value() || sync.outputLayout->empty()) {
@@ -458,6 +425,31 @@ namespace greeter {
     }
     prefs.powerButtonsPosition = file.appearancePowerButtonsPosition;
     prefs.schemeSelectorPosition = file.appearanceSchemeSelectorPosition;
+    if (file.clockEnabled.has_value()) {
+      prefs.clockEnabled = *file.clockEnabled;
+    }
+    if (file.clockPosition.has_value()) {
+      constexpr std::array<std::string_view, 7> kClockPositions{"above-panel", "top-left",    "top-center",
+                                                                "top-right",   "bottom-left", "bottom-center",
+                                                                "bottom-right"};
+      if (std::ranges::find(kClockPositions, *file.clockPosition) != kClockPositions.end()) {
+        prefs.clockPosition = *file.clockPosition;
+      } else {
+        kLog.warn("invalid clock.position '{}' (using above-panel)", *file.clockPosition);
+      }
+    }
+    if (file.clockTimeFormat.has_value()) {
+      prefs.clockTimeFormat = *file.clockTimeFormat;
+    }
+    if (file.clockDateFormat.has_value()) {
+      prefs.clockDateFormat = *file.clockDateFormat;
+    }
+    if (file.clockTimeFontSize.has_value()) {
+      prefs.clockTimeFontSize = *file.clockTimeFontSize;
+    }
+    if (file.clockDateFontSize.has_value()) {
+      prefs.clockDateFontSize = *file.clockDateFontSize;
+    }
     if (file.authAllowEmptyPassword.has_value()) {
       prefs.allowEmptyPassword = *file.authAllowEmptyPassword;
     }
@@ -553,7 +545,8 @@ namespace greeter {
     }
 
     if (!config::writeSync(path, sync)) {
-      if (!std::filesystem::exists(path)) {
+      std::error_code ec;
+      if (!std::filesystem::exists(path, ec)) {
         kLog.warn(
             "cannot create {}; greetd user needs write access to {} (run: "
             "noctalia-greeter-apply-appearance --setup-system)",

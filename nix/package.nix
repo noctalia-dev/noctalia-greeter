@@ -18,6 +18,7 @@
   harfbuzz,
   libxkbcommon,
   libwebp,
+  libjxl,
   glib,
   librsvg,
   libxml2,
@@ -55,11 +56,6 @@ in
         ]);
     };
 
-    postPatch = ''
-      # Remove -march=native and -mtune=native for reproducible builds
-      sed -i "s/'-march=native', '-mtune=native',//" meson.build
-    '';
-
     nativeBuildInputs = [
         meson
         ninja
@@ -81,6 +77,7 @@ in
       harfbuzz
       libxkbcommon
       libwebp
+      libjxl
       glib
       librsvg
       libxml2

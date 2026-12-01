@@ -51,11 +51,46 @@ greetd does not interpret a bare environment assignment as a command, so keep th
 
 Check the logs first. Confirm that `/var/lib/noctalia-greeter` exists, is mode `0750`, and is owned by the account configured as greetd's greeter user. Also verify that the greeter package's required `assets/` tree was installed.
 
-For a source checkout, `sudo ./scripts/setup_greeter_system.sh` performs the complete system setup; `just setup-log-dir` repairs only the state directory. Those commands are available only from the source tree. Packaged installations should use their distribution's setup or reinstall procedure. See [Installation](installation.md#3-configure-greetd).
+Follow [greeter state initialization](installation.md#initialize-greeter-state), including the tmpfiles override if greetd uses a custom greeter account. Run `sudo noctalia-greeter-apply-appearance --setup-system` to initialize or repair the configuration files after fixing directory ownership. Whether reinstalling a package performs this setup depends on the distribution's packaging.
+
+For a source checkout, `sudo ./scripts/setup_greeter_system.sh` performs the complete system setup, including its PAM adjustment; `just setup-log-dir` repairs only the state directory. Follow your distribution's PAM integration and setup procedure. See [Installation](installation.md#3-configure-greetd).
 
 ### Black screen after reboot
 
 Treat this like a blank screen: inspect the current-boot logs, confirm that the state directory was recreated with the right owner, and check that referenced wallpaper files still exist. A tmpfiles rule that assumes a different greeter account can recreate the directory with the wrong ownership.
+
+If the compositor reports `no usable mode (0x0)` for an external display, its
+connector is present but has no usable resolution yet. The compositor skips
+that output while keeping other selected displays usable, then retries on a
+backend output change. Check the display's power, cable, dock, and adapter if
+it never acquires a mode. An explicit output pin still limits the greeter to
+the selected display; remove the pin to allow another connected display.
+
+### Intel eDP stays black until a VT switch
+
+If the compositor log shows a successful output modeset and first frame, but an
+internal Intel display remains black until switching to another VT and back,
+inspect the kernel journal:
+
+```sh
+journalctl -b -k | grep -F "Selective fetch area calculation failed"
+```
+
+This can indicate an i915 Panel Self Refresh 2 (PSR2) selective-fetch problem,
+particularly on Meteor Lake laptops. The warning alone does not prove the
+cause, because i915 normally falls back to a full update. Update the kernel and
+firmware first. As a diagnostic, temporarily add this kernel parameter in the
+bootloader:
+
+```text
+i915.enable_psr2_sel_fetch=0
+```
+
+If that makes the greeter visible on the first modeset, persist the parameter
+through the distribution's bootloader configuration and report the hardware
+and kernel version to the distribution or Intel DRM maintainers. The parameter
+disables a display power-saving optimization and may increase power use. See
+the related [upstream Intel DRM PSR report](https://gitlab.freedesktop.org/drm/i915/kernel/-/work_items/11762).
 
 ### Failed to spawn client or wrong executable path
 
@@ -133,9 +168,94 @@ This command terminates greeter and compositor processes and stops greetd, so us
 
 ## Login and session
 
+### Keyring or KWallet asks for a password after login
+
+GNOME Keyring and KWallet store passwords used by applications, such as saved
+Wi-Fi or browser credentials. Their unlock password is separate from your
+account password, so a successful login does not necessarily unlock them.
+Automatic unlocking needs integration between your secret store and greetd,
+the login service behind Noctalia Greeter.
+
+#### Password login
+
+The password you enter at login can also unlock your keyring or wallet when
+their passwords match and login integration is enabled:
+
+1. Install your chosen store and its login integration. On Arch Linux, use
+   `gnome-keyring` for GNOME Keyring or `kwallet-pam` for KWallet; other
+   distributions may package the integration separately.
+2. In **Passwords and Keys (Seahorse)**, set the **Login** keyring password to
+   your account password. For KWallet, use **KWalletManager** to do the same
+   for **kdewallet**.
+3. Enable the integration in `/etc/pam.d/greetd`. For greetd, this is the file
+   to change even if a general guide uses `/etc/pam.d/login`.
+
+For **GNOME Keyring**, add these entries if they are not already present in
+that file or its included configuration:
+
+```text
+auth       optional     pam_gnome_keyring.so
+session    optional     pam_gnome_keyring.so auto_start
+```
+
+For **KWallet** on current Arch Linux (Plasma 6), use these instead:
+
+```text
+auth       optional     pam_kwallet5.so
+session    optional     pam_kwallet5.so auto_start force_run kwalletd=/usr/bin/ksecretd
+```
+
+Keep the existing rules: the `auth` entry goes after password authentication,
+and the `session` entry goes after the existing session setup. On NixOS or
+other systems that generate PAM files, enable the integration through the
+system configuration instead.
+
+Standalone compositor sessions, such as niri or Hyprland, may also need to
+start the store's session helper. See [GNOME Keyring setup](https://wiki.archlinux.org/title/GNOME/Keyring#PAM_step)
+or [KWallet setup](https://wiki.archlinux.org/title/KDE_Wallet#Configure_PAM_on_Plasma_6_(KF6))
+for startup instructions. KWallet's daemon path may differ on other
+distributions; its automatic unlocking supports password-encrypted wallets,
+not GPG wallets.
+
+If you log in with a fingerprint, face, or smartcard instead of a password,
+there may be no password available to unlock the store. A separate unlock
+prompt is then expected.
+
+#### Autologin with an encrypted disk
+
+greetd's `[initial_session]` autologin skips the login screen, so no account
+password is entered to unlock the keyring. You can unlock it when prompted
+after login, or configure it to reuse the disk password entered at boot.
+
+Reusing the disk password requires it to match your keyring or wallet password
+and remain available to the login service. greetd skips the authentication
+step during autologin, so the password-login entries above cannot capture a
+password. Instead, install `pam_fde_boot_pw` and configure it in the session
+section of `/etc/pam.d/greetd`, before the keyring or wallet starts. Use
+`inject_for=gkr` for GNOME Keyring or `inject_for=kwallet5` for KWallet.
+Follow the
+[ArchWiki greetd autologin guide](https://wiki.archlinux.org/title/Greetd#Unlocking_keyring_on_autologin_using_the_cryptsetup_password)
+for GNOME Keyring or KWallet setup.
+
+If the disk unlocks without a password, or the boot password is no longer
+available, you will still need to unlock the keyring separately.
+
 ### `Login service stopped responding`
 
 greetd did not answer a request before the watchdog expired. Inspect the greetd journal for a stalled or crashed PAM or session worker, then restart greetd. `[auth].request_timeout` controls the watchdog; its default is `60` seconds, and `0` disables it. See [Configuration](configuration.md).
+
+### Waiting for the previous login attempt to finish
+
+After Back or an account change on any monitor, the greeter cancels the previous
+account's authentication before accepting another password. If PAM is still
+waiting on a device, cancellation waits for its pending reply. The new account
+can be selected during this wait, but password entry stays disabled until
+greetd confirms cancellation. Passwords and replies from the previous account
+are discarded.
+
+If cancellation fails or greetd stops responding, the greeter disables login
+and asks for a greetd restart. Check the greetd journal for the underlying PAM
+or connection error.
 
 ### Fingerprint blocks password login
 
@@ -172,7 +292,7 @@ watchdog does not expire before PAM reaches the password fallback.
 
 ### Wrong session is selected on startup
 
-Use the desktop entry's exact **`Name=`** value from `noctalia-greeter sessions`, not its `.desktop` filename. Command-line `--session` takes precedence over `[session].default`, which takes precedence over the last-used `[session].last` value in `sync.toml`.
+Use the desktop entry's **`Name=`** value from `noctalia-greeter sessions`, or its `.desktop` filename without the extension. A `Name=` match wins if both apply. Command-line `--session` takes precedence over `[session].default`, which takes precedence over the last-used `[session].last` value in `sync.toml`.
 
 Put names containing spaces or punctuation in `greeter.toml` instead of leaving them unquoted in the greetd command. See [Default session](configuration.md#default-session).
 
@@ -294,6 +414,16 @@ then log out to view the newly installed appearance.
 This is expected when using seatd without logind or elogind: Polkit has no active graphical session to associate with the process. Use terminal or console `pkexec` for an administrator-authenticated sync, or install elogind to provide session tracking. A passwordless rule limited to active local sessions cannot match a seatd-only session.
 
 ## Appearance and input
+
+### Date format or language differs from the desktop
+
+The default clock format `%A, %x` matches Noctalia and follows the greeter's time locale. `MM/DD/YY` is the C locale's date format; US English also uses month-first dates. This alone does not mean the clock has a hardcoded US format.
+
+greetd constructs the greeter's environment through PAM and optional profile scripts, so locale variables from the desktop or greetd service may not reach the greeter. If `LC_ALL`, `LC_TIME`, and `LANG` are all missing or empty, the greeter loads the system time locale from `/etc/locale.conf` or `/etc/default/locale`. With neither file configured, it tries installed locales in this order: `en_US.UTF-8`, `C.UTF-8`, `C`.
+
+Look for the `locale:` startup log line. It reports `LANG`, `LC_ALL`, `LC_TIME`, and the active `LC_TIME`. A warning means the requested locale could not be loaded; check installed locales with `locale -a`. Running `locale` in your desktop terminal shows that terminal's environment, which can differ from the greeter's.
+
+Correct the system locale configuration or set `LC_TIME` explicitly in greetd's session command, as shown under [Clock](configuration.md#clock). An inherited `LC_ALL` overrides both `LC_TIME` and `LANG`, including when it is `C` or `C.UTF-8`. Restart greetd after changing its environment. To choose a fixed presentation instead, set `[clock].date_format` in `greeter.toml`.
 
 ### User avatars are missing
 

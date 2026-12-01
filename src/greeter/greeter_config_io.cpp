@@ -48,9 +48,11 @@ namespace {
         || key == "appearance"
         || key == "output"
         || key == "cursor"
+        || key == "pointer"
         || key == "keyboard"
         || key == "auth"
-        || key == "idle";
+        || key == "idle"
+        || key == "clock";
   }
 
   [[nodiscard]] bool isKnownSessionKey(std::string_view key) {
@@ -78,6 +80,7 @@ namespace {
 
   [[nodiscard]] bool isKnownOutputKey(std::string_view key) {
     return key == "name"
+        || key == "use_synced_settings"
         || key == "layout"
         || key == "scale"
         || key == "scales"
@@ -88,6 +91,15 @@ namespace {
   }
 
   [[nodiscard]] bool isKnownIdleKey(std::string_view key) { return key == "timeout"; }
+
+  [[nodiscard]] bool isKnownClockKey(std::string_view key) {
+    return key == "enabled"
+        || key == "position"
+        || key == "time_format"
+        || key == "date_format"
+        || key == "time_font_size"
+        || key == "date_font_size";
+  }
 
   [[nodiscard]] bool isKnownCursorKey(std::string_view key) { return key == "theme" || key == "size" || key == "path"; }
 
@@ -155,7 +167,24 @@ namespace {
     return std::nullopt;
   }
 
-  [[nodiscard]] greeter::config::GreeterTomlWallpaper parseWallpaperTable(const toml::table& table) {
+  [[nodiscard]] std::optional<float>
+  wallpaperIntensityValue(const std::filesystem::path& path, const toml::table& table, std::string_view key) {
+    const auto* node = table.get(key);
+    if (node == nullptr) {
+      return std::nullopt;
+    }
+    if (const auto value = node->value<double>()) {
+      const auto intensity = static_cast<float>(*value);
+      if (std::isfinite(intensity) && intensity >= 0.0f && intensity <= 1.0f) {
+        return intensity;
+      }
+    }
+    kLog.warn("{}: invalid wallpaper {} value (expected 0.0-1.0)", path.string(), key);
+    return std::nullopt;
+  }
+
+  [[nodiscard]] greeter::config::GreeterTomlWallpaper
+  parseWallpaperTable(const std::filesystem::path& path, const toml::table& table) {
     greeter::config::GreeterTomlWallpaper wallpaper;
     if (const auto* pathNode = table.get("path")) {
       wallpaper.path = stringValue(*pathNode);
@@ -166,6 +195,8 @@ namespace {
     if (const auto* fillColorNode = table.get("fill_color")) {
       wallpaper.fillColor = stringValue(*fillColorNode);
     }
+    wallpaper.blur = wallpaperIntensityValue(path, table, "blur");
+    wallpaper.tint = wallpaperIntensityValue(path, table, "tint");
     return wallpaper;
   }
 
@@ -264,7 +295,7 @@ namespace {
             }
           } else if (entryView == "wallpaper") {
             if (const auto* wallpaperTable = entryNode.as_table()) {
-              config.appearance.wallpaper = parseWallpaperTable(*wallpaperTable);
+              config.appearance.wallpaper = parseWallpaperTable(path, *wallpaperTable);
             } else {
               kLog.warn("{}: appearance.wallpaper must be a table", path.string());
             }
@@ -272,13 +303,52 @@ namespace {
             if (const auto* wallpapersTable = entryNode.as_table()) {
               for (const auto& [connectorKey, connectorNode] : *wallpapersTable) {
                 if (const auto* connectorTable = connectorNode.as_table()) {
-                  config.appearance.wallpapers[std::string(connectorKey.str())] = parseWallpaperTable(*connectorTable);
+                  config.appearance.wallpapers[std::string(connectorKey.str())] =
+                      parseWallpaperTable(path, *connectorTable);
                 } else {
                   kLog.warn("{}: appearance.wallpapers.{} must be a table", path.string(), connectorKey.str());
                 }
               }
             } else {
               kLog.warn("{}: appearance.wallpapers must be a table", path.string());
+            }
+          }
+        } else if (keyView == "clock") {
+          if (!isKnownClockKey(entryView)) {
+            warnUnknownSectionKey(path, keyView, entryView);
+            continue;
+          }
+          if (entryView == "enabled") {
+            if (const auto value = entryNode.value<bool>()) {
+              config.clockEnabled = *value;
+            } else {
+              kLog.warn("{}: invalid clock.enabled value", path.string());
+            }
+          } else if (entryView == "position") {
+            config.clockPosition = stringValue(entryNode);
+          } else if (entryView == "time_format") {
+            if (const auto value = entryNode.value<std::string>()) {
+              config.clockTimeFormat = *value;
+            } else {
+              kLog.warn("{}: invalid clock.time_format value", path.string());
+            }
+          } else if (entryView == "date_format") {
+            if (const auto value = entryNode.value<std::string>()) {
+              config.clockDateFormat = *value;
+            } else {
+              kLog.warn("{}: invalid clock.date_format value", path.string());
+            }
+          } else if (entryView == "time_font_size") {
+            if (const auto value = positiveFloatValue(entryNode)) {
+              config.clockTimeFontSize = *value;
+            } else {
+              kLog.warn("{}: invalid clock.time_font_size value", path.string());
+            }
+          } else if (entryView == "date_font_size") {
+            if (const auto value = positiveFloatValue(entryNode)) {
+              config.clockDateFontSize = *value;
+            } else {
+              kLog.warn("{}: invalid clock.date_font_size value", path.string());
             }
           }
         } else if (keyView == "output") {
@@ -288,6 +358,12 @@ namespace {
           }
           if (entryView == "name") {
             config.outputName = stringValue(entryNode);
+          } else if (entryView == "use_synced_settings") {
+            if (const auto value = entryNode.value<bool>()) {
+              config.outputUseSyncedSettings = *value;
+            } else {
+              kLog.warn("{}: invalid output.use_synced_settings value (expected a boolean)", path.string());
+            }
           } else if (entryView == "layout") {
             config.outputLayout = stringValue(entryNode);
           } else if (entryView == "scale") {
@@ -346,6 +422,24 @@ namespace {
             config.cursorSize = *size;
           } else {
             kLog.warn("{}: invalid cursor.size value", path.string());
+          }
+        } else if (keyView == "pointer") {
+          if (entryView == "accel_profile") {
+            const auto profile = stringValue(entryNode);
+            if (profile.has_value() && (*profile == "flat" || *profile == "adaptive")) {
+              config.pointerAccelProfile = *profile;
+            } else {
+              kLog.warn("{}: invalid pointer.accel_profile (expected flat or adaptive)", path.string());
+            }
+          } else if (entryView == "accel_speed") {
+            const auto speed = entryNode.value<double>();
+            if (speed.has_value() && std::isfinite(*speed) && *speed >= -1.0 && *speed <= 1.0) {
+              config.pointerAccelSpeed = *speed;
+            } else {
+              kLog.warn("{}: invalid pointer.accel_speed (expected a number from -1 to 1)", path.string());
+            }
+          } else {
+            warnUnknownSectionKey(path, keyView, entryView);
           }
         } else if (keyView == "keyboard") {
           if (!isKnownKeyboardKey(entryView)) {
@@ -409,6 +503,12 @@ namespace {
           t.insert_or_assign(std::string(key), value);
         }
     );
+    if (wallpaper.blur.has_value()) {
+      table.insert_or_assign("blur", static_cast<double>(*wallpaper.blur));
+    }
+    if (wallpaper.tint.has_value()) {
+      table.insert_or_assign("tint", static_cast<double>(*wallpaper.tint));
+    }
     return table;
   }
 
@@ -521,12 +621,46 @@ namespace {
       root.insert("appearance", std::move(appearance));
     }
 
+    if (config.clockEnabled.has_value()
+        || config.clockPosition.has_value()
+        || config.clockTimeFormat.has_value()
+        || config.clockDateFormat.has_value()
+        || config.clockTimeFontSize.has_value()
+        || config.clockDateFontSize.has_value()) {
+      toml::table clock;
+      if (config.clockEnabled.has_value()) {
+        clock.insert_or_assign("enabled", *config.clockEnabled);
+      }
+      insertString(
+          clock, "position", config.clockPosition,
+          [](toml::table& table, std::string_view key, const std::string& value) {
+            table.insert_or_assign(std::string(key), value);
+          }
+      );
+      if (config.clockTimeFormat.has_value()) {
+        clock.insert_or_assign("time_format", *config.clockTimeFormat);
+      }
+      if (config.clockDateFormat.has_value()) {
+        clock.insert_or_assign("date_format", *config.clockDateFormat);
+      }
+      if (config.clockTimeFontSize.has_value()) {
+        clock.insert_or_assign("time_font_size", *config.clockTimeFontSize);
+      }
+      if (config.clockDateFontSize.has_value()) {
+        clock.insert_or_assign("date_font_size", *config.clockDateFontSize);
+      }
+      root.insert("clock", std::move(clock));
+    }
+
     toml::table output;
     insertString(
         output, "name", config.outputName, [](toml::table& table, std::string_view key, const std::string& value) {
           table.insert_or_assign(std::string(key), value);
         }
     );
+    if (config.outputUseSyncedSettings.has_value()) {
+      output.insert_or_assign("use_synced_settings", *config.outputUseSyncedSettings);
+    }
     insertString(
         output, "layout", config.outputLayout, [](toml::table& table, std::string_view key, const std::string& value) {
           table.insert_or_assign(std::string(key), value);
@@ -588,6 +722,20 @@ namespace {
     );
     if (!cursor.empty()) {
       root.insert("cursor", std::move(cursor));
+    }
+
+    toml::table pointer;
+    insertString(
+        pointer, "accel_profile", config.pointerAccelProfile,
+        [](toml::table& table, std::string_view key, const std::string& value) {
+          table.insert_or_assign(std::string(key), value);
+        }
+    );
+    if (config.pointerAccelSpeed.has_value()) {
+      pointer.insert_or_assign("accel_speed", *config.pointerAccelSpeed);
+    }
+    if (!pointer.empty()) {
+      root.insert("pointer", std::move(pointer));
     }
 
     toml::table keyboard;
@@ -940,18 +1088,21 @@ namespace greeter::config {
 
     std::ostringstream out;
     out << "# noctalia-greeter greeter.toml (declarative; Nix-safe; UI and Sync never write this)\n";
-    out << "# Last-used session lives in sync.toml; UI/Sync also fall back to sync.toml for scheme\n";
-    out << "# and output layout/transforms when not set here. Session power actions/menu entries are\n";
+    out << "# Last-used session lives in sync.toml; UI/Sync also fall back to sync.toml for scheme.\n";
+    out << "# Output layout/transforms/scales fall back to sync.toml when not set here and\n";
+    out << "# output.use_synced_settings is true (default). Session power actions/menu entries are\n";
     out << "# Sync-only (sync.toml [session.power]/[[session.actions]]) and are not settable here.\n";
     out << "# [session] default, [user] default\n";
     out << "# [appearance] scheme, password_style, hide_logo, show_real_names, power_buttons_position, "
            "scheme_selector_position, theme_mode, corner_radius_scale, font_family\n";
-    out << "# [appearance.palette] full color role table, [appearance.wallpaper] path/fill_mode/fill_color\n";
+    out << "# [appearance.palette] full color role table, [appearance.wallpaper] "
+           "path/fill_mode/fill_color/blur/tint\n";
     out << "# [appearance.wallpapers.<connector>] per-output wallpaper overrides\n";
-    out << "# [output] name/layout/scale/scales/width/height/refresh_rate/transforms, "
+    out << "# [output] name/use_synced_settings/layout/scale/scales/width/height/refresh_rate/transforms, "
            "[idle] timeout, [cursor] theme/size/path\n";
-    out << "# [keyboard] layout/variant/options/numlock\n";
+    out << "# [keyboard] layout/variant/options/numlock, [pointer] accel_profile/accel_speed\n";
     out << "# [auth] allow_empty_password (bool), request_timeout (0-3600 seconds; default 60, 0 disables)\n";
+    out << "# [clock] enabled/position/time_format/date_format/time_font_size/date_font_size\n";
     out << '\n';
     out << formatToml(table);
 
@@ -1030,12 +1181,14 @@ namespace {
     greeter::config::GreeterSyncFile sync =
         hasLegacyState ? greeter::config::loadSync(legacyStatePath) : greeter::config::GreeterSyncFile{};
 
-    greeter::config::GreeterConfigFile conf = greeter::config::loadConfig(confPath);
+    const greeter::config::GreeterConfigFile conf = greeter::config::loadConfig(confPath);
+    const bool migrateOutputs = conf.outputUseSyncedSettings.value_or(true);
     const bool hasRuntime = (conf.sessionLast.has_value() && !conf.sessionLast->empty())
         || (conf.appearanceScheme.has_value() && !conf.appearanceScheme->empty())
-        || (conf.outputLayout.has_value() && !conf.outputLayout->empty())
-        || (conf.outputTransforms.has_value() && !conf.outputTransforms->empty())
-        || (conf.outputScales.has_value() && !conf.outputScales->empty());
+        || (migrateOutputs
+            && ((conf.outputLayout.has_value() && !conf.outputLayout->empty())
+                || (conf.outputTransforms.has_value() && !conf.outputTransforms->empty())
+                || (conf.outputScales.has_value() && !conf.outputScales->empty())));
     if (!hasLegacyState && !hasRuntime) {
       return;
     }
@@ -1046,13 +1199,13 @@ namespace {
     if (conf.appearanceScheme.has_value() && !conf.appearanceScheme->empty()) {
       sync.appearanceScheme = conf.appearanceScheme;
     }
-    if (conf.outputLayout.has_value() && !conf.outputLayout->empty()) {
+    if (migrateOutputs && conf.outputLayout.has_value() && !conf.outputLayout->empty()) {
       sync.outputLayout = conf.outputLayout;
     }
-    if (conf.outputTransforms.has_value() && !conf.outputTransforms->empty()) {
+    if (migrateOutputs && conf.outputTransforms.has_value() && !conf.outputTransforms->empty()) {
       sync.outputTransforms = conf.outputTransforms;
     }
-    if (conf.outputScales.has_value() && !conf.outputScales->empty()) {
+    if (migrateOutputs && conf.outputScales.has_value() && !conf.outputScales->empty()) {
       sync.outputScales = conf.outputScales;
     }
     if (!greeter::config::writeSync(syncPath, sync)) {
@@ -1061,16 +1214,8 @@ namespace {
     }
 
     if (hasRuntime) {
-      conf.sessionLast.reset();
-      conf.appearanceScheme.reset();
-      conf.outputLayout.reset();
-      conf.outputTransforms.reset();
-      conf.outputScales.reset();
-      if (!greeter::config::writeConfig(confPath, conf)) {
-        kLog.warn("migrated sync.toml but failed to strip runtime keys from {}", confPath.string());
-        return;
-      }
-      kLog.info("migrated runtime keys from greeter.toml into {}", syncPath.string());
+      // Keep declarative settings intact so they still override later Sync/UI changes.
+      kLog.info("copied legacy runtime keys from {} into {}", confPath.string(), syncPath.string());
     } else {
       kLog.info("migrated {} to {}", legacyStatePath.string(), syncPath.string());
     }
@@ -1095,11 +1240,18 @@ extern "C" void greeter_compositor_config_load(const char* state_dir, struct gre
   migrateLegacyRuntimeKeysToSync(confPath, syncPath);
 
   const greeter::config::GreeterConfigFile config = greeter::config::loadConfig(confPath);
-  const greeter::config::GreeterSyncFile sync = greeter::config::loadSync(syncPath);
+  const greeter::config::GreeterSyncFile sync = config.outputUseSyncedSettings.value_or(true)
+      ? greeter::config::loadSync(syncPath)
+      : greeter::config::GreeterSyncFile{};
 
   copyString(out->preferred_output, sizeof(out->preferred_output), config.outputName);
   copyString(out->cursor_theme, sizeof(out->cursor_theme), config.cursorTheme);
   copyString(out->cursor_path, sizeof(out->cursor_path), config.cursorPath);
+  copyString(out->pointer_accel_profile, sizeof(out->pointer_accel_profile), config.pointerAccelProfile);
+  if (config.pointerAccelSpeed.has_value()) {
+    out->pointer_accel_speed_set = 1;
+    out->pointer_accel_speed = *config.pointerAccelSpeed;
+  }
   copyString(out->keyboard_layout, sizeof(out->keyboard_layout), config.keyboardLayout);
   copyString(out->keyboard_variant, sizeof(out->keyboard_variant), config.keyboardVariant);
   copyString(out->keyboard_options, sizeof(out->keyboard_options), config.keyboardOptions);
