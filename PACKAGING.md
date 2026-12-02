@@ -155,7 +155,8 @@ tree.
 | Dependency | Role |
 |---|---|
 | **greetd** | Display manager; greeter runs as greetd's `default_session` |
-| **D-Bus** | `noctalia-greeter-session` wraps the compositor in `dbus-run-session` |
+| **D-Bus and `dbus-run-session`** | The session wrapper uses `dbus-run-session`; some distributions split it into a separate package |
+| IANA timezone data (`tzdata`) | Named clock timezones |
 | Bash | Installed setup scripts |
 | C++ runtime libraries | Greeter and helper binaries |
 | PAM (`/etc/pam.d/greetd`) | Authentication |
@@ -165,7 +166,7 @@ tree.
 | wlroots 0.20 | `noctalia-greeter-compositor` (KMS, libinput, xkbcommon, wayland-server) |
 | libinput | Direct input handling in the compositor |
 | Mesa / EGL / GLES | Greeter client rendering (or epoxy where distros split packages that way) |
-| Cairo, Pango, Fontconfig, FreeType, HarfBuzz, librsvg, GLib | Text and UI rendering |
+| Cairo, Pango, Fontconfig, FreeType, HarfBuzz, librsvg, GLib >= 2.68 | Text/UI rendering and timezone conversion (including libc++ builds) |
 | libxml2 | Validate the installed Polkit action before enabling passwordless sync |
 | libwebp | WebP wallpaper decoding |
 | libjxl | JPEG XL wallpaper decoding |
@@ -254,6 +255,11 @@ files and symlinks and never enables, starts or restarts services. Mark that
 config as a preserved configuration file in your package manager too. Keep one
 selected display manager and coordinate its VT/getty policy through the native
 platform mechanism; runit service-directory roots and dinit search paths vary.
+The systemd unit prepares state in `ExecStartPre` and launches greetd directly,
+preserving the platform's SELinux domain transition. SELinux packages must also
+label the state directory using the native display-manager policy, including
+after boot-time recreation; a native unit drop-in can run `restorecon` after
+preparation. Keep enforcing mode enabled during VM acceptance.
 
 Override `deployment_greetd`, `deployment_config`, `deployment_state_dir`,
 `deployment_vt` and the two `deployment_*pam_service` values as needed.
@@ -290,6 +296,10 @@ seat and activation integration in a booted VM before shipping it.
 Document the exact service/config selected by your package, next-boot selection
 or TTY cutover, status/log access and rollback. Users of a complete integration
 should not need manual account creation, ownership changes or PAM patching.
+
+For a nonstandard zoneinfo location, set `timezone_data_dir` at build time.
+The Nix package supplies its tzdata path so privileged helpers can validate
+named timezones with a clean environment.
 
 ## Greeter session user resolution
 

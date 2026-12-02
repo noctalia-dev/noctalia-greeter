@@ -126,7 +126,15 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         unit = configparser.ConfigParser(interpolation=None, strict=False)
         unit.read(self.output / 'noctalia-greeter.service')
-        self.assertEqual(json.loads(unit['Service']['ExecStart']).replace('%%', '%'), self.values['launcher'])
+        command = [item.replace('$$', '$').replace('%%', '%')
+                   for item in shlex.split(unit['Service']['ExecStart'])]
+        self.assertEqual(command, [self.values['greetd'], '--config', self.values['config']])
+        self.assertEqual(shlex.split(unit['Service']['ExecStartPre']),
+                         [self.values['launcher'], '--prepare-only'])
+        environment = dict(item.replace('%%', '%').split('=', 1)
+                           for item in shlex.split(unit['Service']['Environment']))
+        self.assertEqual(environment, {'GREETD_CONFIG': self.values['config'],
+                                      'NOCTALIA_GREETER_STATE_DIR': self.values['state-dir']})
         self.assertNotIn('User', unit['Service'])
         self.assertIn('greetd.service', unit['Unit']['Conflicts'])
         self.assertIn('getty@tty7.service', unit['Unit']['Conflicts'])
@@ -139,11 +147,17 @@ class ProfileTests(unittest.TestCase):
 
     def test_service_manager_expansions_remain_literal(self) -> None:
         launcher = str(self.directory / 'libexec/start $literal%')
-        result = self.generate(launcher=launcher, user='site.login', pam_service='site.login')
+        daemon = str(self.directory / 'bin/greetd $literal%')
+        result = self.generate(launcher=launcher, greetd=daemon, user='site.login', pam_service='site.login')
         self.assertEqual(result.returncode, 0, result.stderr)
         unit = configparser.ConfigParser(interpolation=None, strict=False)
         unit.read(self.output / 'noctalia-greeter.service')
-        self.assertEqual(json.loads(unit['Service']['ExecStart']).replace('$$', '$').replace('%%', '%'), launcher)
+        command = [item.replace('$$', '$').replace('%%', '%')
+                   for item in shlex.split(unit['Service']['ExecStart'])]
+        self.assertEqual(command, [daemon, '--config', self.values['config']])
+        preflight = [item.replace('$$', '$').replace('%%', '%')
+                     for item in shlex.split(unit['Service']['ExecStartPre'])]
+        self.assertEqual(preflight, [launcher, '--prepare-only'])
         command = next(line.split('=', 1)[1].strip() for line in
                        self.read('noctalia-greeter.dinit').splitlines() if line.startswith('command ='))
         self.assertEqual(json.loads(command).replace('$$', '$'), launcher)

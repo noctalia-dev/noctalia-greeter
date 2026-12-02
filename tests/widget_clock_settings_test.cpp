@@ -81,8 +81,9 @@ int main() {
     rejects("format", std::vector<std::string>{"%H:%M"});
     for (const auto zone : std::array<std::string_view, 5>{"", "UTC", "Etc/UTC", "Europe/Berlin", "Pacific/Kiritimati"})
       accepts("timezone", std::string(zone));
-    for (const auto zone : std::array<std::string_view, 8>{
-             "Not/A_Timezone", "Europe/Berln", "Europe/berlin", " UTC", "UTC ", ":UTC", "/etc/localtime", "../UTC"
+    for (const auto zone : std::array<std::string_view, 10>{
+             "Not/A_Timezone", "Europe/Berln", "Europe/berlin", " UTC", "UTC ", ":UTC", "/etc/localtime", "../UTC",
+             "+03", "BAD5"
          })
       rejects("timezone", std::string(zone));
     rejects("timezone", false);

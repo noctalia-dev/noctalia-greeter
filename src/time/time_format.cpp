@@ -1,11 +1,14 @@
 #include "time/time_format.h"
 
+#include "time/timezone.h"
+
 #include <algorithm>
 #include <chrono>
 #include <ctime>
 #include <format>
 #include <locale>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -186,11 +189,13 @@ std::string formatLocalTime(const std::string_view format) {
 std::string formatTimezoneUnixTime(std::int64_t unixSeconds, std::string_view format, std::string_view timezoneName) {
   if (timezoneName.empty())
     return formatLocalUnixTime(unixSeconds, format);
+  const auto zone = loadNamedTimezone(timezoneName);
+  const int interval = g_time_zone_find_interval(zone.get(), G_TIME_TYPE_UNIVERSAL, unixSeconds);
+  if (interval < 0)
+    throw std::out_of_range("timezone has no interval for timestamp");
+  const auto offset = g_time_zone_get_offset(zone.get(), interval);
   using namespace std::chrono;
-  const auto* zone = locate_zone(timezoneName);
-  const auto timestamp = sys_seconds{seconds{unixSeconds}};
-  const auto info = zone->get_info(timestamp);
-  const auto local = zone->to_local(timestamp);
+  const auto local = local_seconds{seconds{unixSeconds}} + seconds{offset};
   const auto localDays = floor<days>(local);
   const year_month_day date{localDays};
   const hh_mm_ss time{local - localDays};
@@ -203,9 +208,9 @@ std::string formatTimezoneUnixTime(std::int64_t unixSeconds, std::string_view fo
   broken.tm_sec = static_cast<int>(time.seconds().count());
   broken.tm_wday = static_cast<int>(weekday(localDays).c_encoding());
   broken.tm_yday = static_cast<int>((localDays - local_days{date.year() / January / 1}).count());
-  broken.tm_isdst = info.save != minutes::zero();
-  broken.tm_gmtoff = static_cast<long>(info.offset.count());
-  broken.tm_zone = info.abbrev.c_str();
+  broken.tm_isdst = g_time_zone_is_dst(zone.get(), interval);
+  broken.tm_gmtoff = static_cast<long>(offset);
+  broken.tm_zone = g_time_zone_get_abbreviation(zone.get(), interval);
   return formatWallTime(unixSeconds, format, broken);
 }
 

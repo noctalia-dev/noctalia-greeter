@@ -30,6 +30,14 @@ endif
 
 subdir('data/deployment')
 
+_timezone_dir = get_option('timezone_data_dir')
+if _timezone_dir != '' and (not _timezone_dir.startswith('/') or '..' in _timezone_dir.split('/'))
+  error('timezone_data_dir must be an absolute path without parent components')
+endif
+_timezone_paths = configuration_data()
+_timezone_paths.set_quoted('GREETER_ZONEINFO_DIR', _timezone_dir)
+configure_file(output: 'greeter_timezone_paths.h', configuration: _timezone_paths)
+
 _deployment_paths = configuration_data()
 _deployment_paths.set_quoted('DEPLOYMENT_CONFIG', _deployment_config)
 _deployment_paths.set_quoted('DEPLOYMENT_STATE', _deployment_state)
@@ -47,7 +55,7 @@ pangocairo_dep     = dependency('pangocairo')
 pangoft2_dep       = dependency('pangoft2')
 librsvg_dep        = dependency('librsvg-2.0')
 libxml2_dep        = dependency('libxml-2.0')
-glib_dep           = dependency('glib-2.0')
+glib_dep           = dependency('glib-2.0', version: '>=2.68')
 gobject_dep        = dependency('gobject-2.0')
 gio_dep            = dependency('gio-2.0')
 wayland_server_dep = dependency('wayland-server')
@@ -625,6 +633,7 @@ test('session-discovery', session_discovery_test)
 time_format_test = executable(
   'time-format-test',
   sources: files('tests/time_format_test.cpp', 'src/time/time_format.cpp'),
+  dependencies: glib_dep,
   include_directories: include_directories('src', 'lib'),
   cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
   build_by_default: false,
@@ -635,6 +644,7 @@ test('time-format', time_format_test)
 time_locale_test = executable(
   'time-locale-test',
   sources: files('tests/time_locale_test.cpp', 'src/time/time_locale.cpp', 'src/time/time_format.cpp'),
+  dependencies: glib_dep,
   include_directories: include_directories('src', 'lib'),
   cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
   build_by_default: false,

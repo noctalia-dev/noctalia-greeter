@@ -58,6 +58,10 @@ int main() {
   ::setenv("TZ", "UTC", 1);
   ::tzset();
   constexpr std::int64_t kExampleTime = 1777885507; // 2026-05-04 09:05:07 UTC
+  // musl can accept an unavailable locale and use its built-in data. Compare
+  // initialization with the native locale API while still checking precedence
+  // and preservation of the explicitly selected identifier.
+  const bool acceptsUnknownLocale = std::setlocale(LC_TIME, "noctalia_INVALID.UTF-8") != nullptr;
 
   resetLocale();
   writeFile(primary, "# system locale\nLC_TIME = 'POSIX' # date preference\nexport LANG=\"C\"\n");
@@ -115,13 +119,19 @@ int main() {
 
   resetLocale();
   writeFile(primary, "LC_TIME=noctalia_INVALID.UTF-8\n");
-  passed = expect("unavailable configured locale is reported", !initialize()) && passed;
+  passed = expect(
+               "configured locale follows native availability",
+               initialize() == acceptsUnknownLocale && environmentValue("LC_TIME") == "noctalia_INVALID.UTF-8"
+           )
+      && passed;
 
   resetLocale();
   ::setenv("LANG", "noctalia_INVALID.UTF-8", 1);
   passed = expect(
-               "unavailable explicit locale is reported without replacement",
-               !initialize() && environmentValue("LC_TIME").empty()
+               "explicit locale follows native availability without replacement",
+               initialize() == acceptsUnknownLocale
+                   && environmentValue("LC_TIME").empty()
+                   && environmentValue("LANG") == "noctalia_INVALID.UTF-8"
            )
       && passed;
 

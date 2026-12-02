@@ -92,6 +92,12 @@ int main() {
     passed = false;
   } catch (const std::exception&) {
   }
+  try {
+    (void)formatTimezoneUnixTime(kExampleTime, "%T", std::string_view("UTC\0invalid", 11));
+    std::println(stderr, "embedded NUL timezone did not throw");
+    passed = false;
+  } catch (const std::exception&) {
+  }
   passed = expect("timezone environment unchanged", std::getenv("TZ"), "UTC") && passed;
   passed = expect("local formatter unchanged", formatLocalUnixTime(kExampleTime, "%T %z"), "09:05:07 +0000") && passed;
 

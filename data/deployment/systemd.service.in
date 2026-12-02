@@ -10,7 +10,8 @@ StartLimitBurst=5
 [Service]
 Type=simple
 ExecStartPre=@LAUNCHER_SYSTEMD@ --prepare-only
-ExecStart=@LAUNCHER_SYSTEMD@
+Environment=@CONFIG_ENV_SYSTEMD@ @STATE_ENV_SYSTEMD@
+ExecStart=@GREETD_SYSTEMD@ --config @CONFIG_SYSTEMD@
 IgnoreSIGPIPE=no
 SendSIGHUP=yes
 TimeoutStopSec=30s

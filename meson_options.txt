@@ -51,3 +51,5 @@ option('deployment_openrc_dependencies', type: 'array', value: ['localmount'],
   description: 'Required OpenRC services for the deployment template')
 option('deployment_dinit_dependencies', type: 'array', value: ['login.target'],
   description: 'Required dinit services for the deployment template')
+option('timezone_data_dir', type: 'string', value: '',
+  description: 'Optional absolute zoneinfo directory; empty uses the platform GLib lookup')

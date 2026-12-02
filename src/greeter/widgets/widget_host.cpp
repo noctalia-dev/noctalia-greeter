@@ -71,7 +71,9 @@ namespace greeter {
       );
 
     auto settings = instance.settings;
-    for (const auto& field : *widgetSettingDefinitions(instance.type))
+    // Keep the optional span alive on compilers without C++23 range lifetime extension.
+    const auto definitions = widgetSettingDefinitions(instance.type);
+    for (const auto& field : *definitions)
       settings.try_emplace(std::string(field.key), field.defaultValue);
     const auto text = [&](const char* key) -> const std::string& { return std::get<std::string>(settings.at(key)); };
     std::unique_ptr<WidgetContent> content;

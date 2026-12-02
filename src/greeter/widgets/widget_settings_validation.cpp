@@ -1,10 +1,10 @@
 #include "greeter/widgets/widget_catalog.h"
 #include "greeter/widgets/widget_settings.h"
 #include "render/core/color.h"
+#include "time/timezone.h"
 #include "ui/palette.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <string>
 #include <string_view>
@@ -24,7 +24,7 @@ namespace greeter {
       if (name.empty())
         return true;
       try {
-        return std::chrono::locate_zone(name) != nullptr;
+        return static_cast<bool>(loadNamedTimezone(name));
       } catch (...) {
         return false;
       }

@@ -26,6 +26,7 @@
   tomlplusplus,
   stb,
   jemalloc,
+  tzdata,
 }: let
   version = lib.fileContents ../VERSION;
   # nixpkgs' stb snapshot predates stb_image_resize2.h. Keep using the system
@@ -88,9 +89,23 @@ in
 
     mesonBuildType = "release";
     # The NixOS module owns account/state declarations, including custom groups.
-    mesonFlags = [ "-Dlegacy_tmpfiles=false" ];
+    mesonFlags = [
+      "-Dlegacy_tmpfiles=false"
+      "-Dtimezone_data_dir=${tzdata}/share/zoneinfo"
+    ];
 
     ninjaFlags = ["-v"];
+
+    # Exercise the shared timezone code with a clean environment: privileged
+    # helper calls must not depend on a caller supplying TZDIR.
+    doCheck = true;
+    checkPhase = ''
+      runHook preCheck
+      meson compile -C . -j "$NIX_BUILD_CORES" time-format-test time-locale-test widget-clock-settings-test
+      env -i PATH="$PATH" HOME="$TMPDIR" LANG=C LC_ALL=C TZDIR=/noctalia-test-missing-zoneinfo \
+        meson test -C . --no-rebuild --print-errorlogs time-format time-locale widget-clock-settings
+      runHook postCheck
+    '';
 
     meta = with lib; {
       description = "Noctalia Greeter - A minimal login greeter for greetd that matches the look and feel of Noctalia Shell";

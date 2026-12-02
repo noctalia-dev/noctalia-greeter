@@ -1,6 +1,7 @@
 #include "greeter/widgets/clock_widget.h"
 
 #include "time/time_format.h"
+#include "time/timezone.h"
 
 #include <chrono>
 #include <ctime>
@@ -17,7 +18,11 @@ namespace greeter {
         localtime_r(&timestamp, &local);
         return hours{local.tm_hour} + minutes{local.tm_min} + seconds{local.tm_sec};
       }
-      const auto local = locate_zone(timezoneName)->to_local(now);
+      const auto zone = loadNamedTimezone(timezoneName);
+      const int interval = g_time_zone_find_interval(zone.get(), G_TIME_TYPE_UNIVERSAL, now.time_since_epoch().count());
+      if (interval < 0)
+        throw std::out_of_range("timezone has no interval for timestamp");
+      const auto local = local_seconds{now.time_since_epoch()} + seconds{g_time_zone_get_offset(zone.get(), interval)};
       return local - floor<days>(local);
     }
   } // namespace

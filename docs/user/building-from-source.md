@@ -17,6 +17,10 @@ wlroots 0.20. The shared Noctalia UI and desktop-widget libraries are included
 in `lib/` and `desktop-widgets/`; no separate shell checkout, submodule download,
 or network fetch is needed to build them.
 
+GLib >= 2.68 and IANA timezone data are required for named clock timezones.
+The session wrapper also needs `dbus-run-session`, which some distributions
+package separately from D-Bus.
+
 The greeter excludes GPU metrics from its Sysmon widget settings. The bundled
 desktop-widget library retains those features for desktop consumers.
 
@@ -25,7 +29,7 @@ desktop-widget library retains those features for desktop consumers.
 
 ```sh
 sudo pacman -S --needed base-devel meson just \
-  greetd dbus \
+  greetd dbus tzdata \
   wayland wayland-protocols wlroots0.20 libinput \
   libglvnd freetype2 fontconfig \
   cairo pango harfbuzz \
@@ -38,7 +42,7 @@ sudo pacman -S --needed base-devel meson just \
 
 ```sh
 sudo dnf install meson gcc-c++ just \
-  greetd dbus \
+  greetd dbus dbus-daemon tzdata \
   wayland-devel wayland-protocols-devel wlroots-devel libinput-devel \
   libEGL-devel mesa-libGLES-devel \
   freetype-devel fontconfig-devel \
@@ -52,7 +56,7 @@ sudo dnf install meson gcc-c++ just \
 
 ```sh
 sudo zypper install meson gcc-c++ just \
-  greetd dbus-1 \
+  greetd dbus-1 tzdata \
   wayland-devel wayland-protocols wlroots-devel libinput-devel \
   Mesa-libEGL-devel Mesa-libGLESv2-devel \
   freetype2-devel fontconfig-devel \
@@ -66,7 +70,7 @@ sudo zypper install meson gcc-c++ just \
 
 ```sh
 sudo apt install meson g++ just \
-  greetd dbus \
+  greetd dbus dbus-daemon tzdata \
   libwayland-dev wayland-protocols libwlroots-0.20-dev libinput-dev \
   libegl-dev libgles-dev \
   libfreetype-dev libfontconfig-dev \
@@ -80,7 +84,7 @@ sudo apt install meson g++ just \
 
 ```sh
 sudo xbps-install meson ninja pkg-config git \
-  greetd dbus \
+  greetd dbus tzdata \
   wayland-devel wayland-protocols wlroots-devel libinput-devel libepoxy-devel \
   MesaLib-devel libglvnd-devel cairo-devel \
   pango-devel fontconfig-devel freetype-devel harfbuzz-devel \
