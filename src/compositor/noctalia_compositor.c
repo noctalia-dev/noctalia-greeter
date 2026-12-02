@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/timerfd.h>
 #include <sys/wait.h>
 #include <syslog.h>
@@ -2625,6 +2626,110 @@ static void resolve_cursor_path(char* path, size_t path_size) {
   wlr_log(WLR_ERROR, "cursor path '%s' (or its share/icons) has no cursor theme; using it as given", path);
 }
 
+#define DISPLAY_GPU_WAIT_ATTEMPTS 20
+#define DISPLAY_GPU_WAIT_NSEC 500000000L
+
+static bool is_drm_card_name(const char* name) {
+  if (strncmp(name, "card", 4) != 0 || name[4] == '\0') {
+    return false;
+  }
+  for (const char* p = name + 4; *p != '\0'; ++p) {
+    if (!isdigit((unsigned char)*p)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool drm_card_has_connected_output(const char* card) {
+  DIR* dir = opendir("/sys/class/drm");
+  if (dir == NULL) {
+    return false;
+  }
+  size_t card_len = strlen(card);
+  bool connected = false;
+  const struct dirent* entry;
+  while (!connected && (entry = readdir(dir)) != NULL) {
+    if (strncmp(entry->d_name, card, card_len) != 0 || entry->d_name[card_len] != '-') {
+      continue;
+    }
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "/sys/class/drm/%s/status", entry->d_name);
+    FILE* file = fopen(path, "r");
+    if (file == NULL) {
+      continue;
+    }
+    char status[32] = {0};
+    if (fgets(status, sizeof(status), file) != NULL && strncmp(status, "connected", 9) == 0) {
+      connected = true;
+    }
+    fclose(file);
+  }
+  closedir(dir);
+  return connected;
+}
+
+static bool session_has_device(struct wlr_session* session, unsigned int major_num, unsigned int minor_num) {
+  struct wlr_device* device;
+  wl_list_for_each(device, &session->devices, link) {
+    if (major(device->dev) == major_num && minor(device->dev) == minor_num) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static int count_missing_display_gpus(struct wlr_session* session) {
+  DIR* dir = opendir("/sys/class/drm");
+  if (dir == NULL) {
+    return 0;
+  }
+  int missing = 0;
+  const struct dirent* entry;
+  while ((entry = readdir(dir)) != NULL) {
+    if (!is_drm_card_name(entry->d_name) || !drm_card_has_connected_output(entry->d_name)) {
+      continue;
+    }
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "/sys/class/drm/%s/dev", entry->d_name);
+    FILE* file = fopen(path, "r");
+    if (file == NULL) {
+      continue;
+    }
+    unsigned int major_num = 0;
+    unsigned int minor_num = 0;
+    bool parsed = fscanf(file, "%u:%u", &major_num, &minor_num) == 2;
+    fclose(file);
+    if (parsed && !session_has_device(session, major_num, minor_num)) {
+      compositor_log_stderr(LOG_WARNING, "display GPU %s is not open yet\n", entry->d_name);
+      missing++;
+    }
+  }
+  closedir(dir);
+  return missing;
+}
+
+// wlroots skips GPUs it cannot open, e.g. one still held by another DRM master at boot
+static struct wlr_backend* create_backend_with_display_gpus(struct wl_event_loop* loop, struct wlr_session** session) {
+  for (int attempt = 1;; ++attempt) {
+    struct wlr_backend* backend = wlr_backend_autocreate(loop, session);
+    if (attempt >= DISPLAY_GPU_WAIT_ATTEMPTS) {
+      return backend;
+    }
+    if (backend != NULL && (*session == NULL || count_missing_display_gpus(*session) == 0)) {
+      return backend;
+    }
+    compositor_log_stderr(LOG_WARNING, "display GPU unavailable, retry %d of %d\n", attempt, DISPLAY_GPU_WAIT_ATTEMPTS);
+    if (backend != NULL) {
+      wlr_backend_destroy(backend);
+      wlr_session_destroy(*session);
+      *session = NULL;
+    }
+    const struct timespec delay = {.tv_sec = 0, .tv_nsec = DISPLAY_GPU_WAIT_NSEC};
+    nanosleep(&delay, NULL);
+  }
+}
+
 int main(int argc, char** argv) {
   compositor_init_logging();
   wlr_log_init(compositor_wlr_log_importance(), compositor_wlr_log);
@@ -2645,7 +2750,7 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  server.backend = wlr_backend_autocreate(wl_display_get_event_loop(server.display), &server.session);
+  server.backend = create_backend_with_display_gpus(wl_display_get_event_loop(server.display), &server.session);
   if (server.backend == NULL) {
     compositor_log_stderr(LOG_ERR, "failed to create wlroots backend\n");
     cleanup_server_resources(&server);
