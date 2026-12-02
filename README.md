@@ -45,9 +45,11 @@ Pair it with **[Noctalia v5](https://github.com/noctalia-dev/noctalia)** if you 
 
 ## Get started
 
-Follow the **[installation guide](docs/user/installation.md)** for distribution
-packages, NixOS, greetd configuration, and a safe handoff from another display
-manager. If no package is available, use the separate
+Follow the **[installation guide](docs/user/installation.md)**: install a package,
+select the login service it provides, and reboot. The guide covers systemd,
+OpenRC, runit, dinit, NixOS and switching from another display manager. Packages
+that supply only the binaries use the guide's manual greetd setup. If no package
+is available, use the separate
 **[source-build guide](docs/user/building-from-source.md)** (C++23, Meson >= 1.1; shared UI and widget libraries bundled in `lib/` and `desktop-widgets/`), then return to the
 main installation flow.
 

@@ -300,14 +300,7 @@ shown below.
 
 ## Apply changes
 
-Restart greetd after changing display settings:
-
-```sh
-sudo systemctl restart greetd
-```
-
-On runit:
-
-```sh
-sudo sv restart greetd
-```
+Apply display settings by restarting the service selected during installation,
+or by rebooting. See [apply later changes](installation.md#apply-later-changes)
+for systemd, OpenRC, runit, dinit and NixOS instructions. Make a service restart
+from a TTY when you are ready to interrupt the graphical login.

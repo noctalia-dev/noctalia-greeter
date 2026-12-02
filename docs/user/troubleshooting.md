@@ -8,6 +8,7 @@ sidebar:
 Start with the greetd and Noctalia Greeter logs. The message immediately before a blank screen, failed login, or failed sync is usually more useful than the visible symptom.
 
 - [Logging](#logging)
+- [Preparation and recovery](#preparation-and-recovery)
 - [Startup and display](#startup-and-display)
 - [Login and session](#login-and-session)
 - [Sync and Polkit](#sync-and-polkit)
@@ -17,13 +18,28 @@ Start with the greetd and Noctalia Greeter logs. The message immediately before 
 
 Under greetd, Noctalia Greeter logs to **syslog** by default. On systemd the messages go to journald; OpenRC systems commonly use syslog-ng, metalog, or another system logger. The session wrapper parks stdout and stderr so wlroots and libseat messages do not flash on the virtual terminal before DRM takes over.
 
-On systemd, inspect the current boot's greetd log and look for the `noctalia-greeter` identifier:
+These commands use our default dedicated service, `noctalia-greeter`.
+Existing stock-greetd integrations and NixOS use `greetd`.
+
+| Init | Status | Service diagnostics |
+| --- | --- | --- |
+| systemd | `systemctl status noctalia-greeter.service` | `journalctl -b -u noctalia-greeter.service` |
+| OpenRC | `rc-service noctalia-greeter status` | The package's syslog/service log |
+| runit | `sudo sv status noctalia-greeter` | The package's `log/run` destination; the dedicated adapter uses syslog |
+| dinit | `sudo dinitctl -s status noctalia-greeter` | `sudo dinitctl -s catlog noctalia-greeter` when the service uses a log buffer |
+
+On systemd, inspect both the complete service log and the greeter's syslog
+identifier; preparation errors can appear before the UI starts:
 
 ```sh
-journalctl -u greetd -b | grep noctalia-greeter
+journalctl -b -u noctalia-greeter.service
+journalctl -b -t noctalia-greeter
 ```
 
-The service may have a different unit name on a distribution-provided setup. On a non-systemd installation, use that system's greetd service log or system log.
+Use the configuration path selected by that service. A dedicated integration
+normally uses `/etc/greetd/noctalia-greeter.toml`; a stock service may use
+`/etc/greetd/config.toml` or `/etc/greetd/greetd.conf`. The package can override
+these paths. Its greetd config is separate from the UI's `greeter.toml`.
 
 `NOCTALIA_GREETER_LOG` changes the destination:
 
@@ -36,14 +52,80 @@ The service may have a different unit name on a distribution-provided setup. On 
 `WLR_LOG` controls messages from the bundled wlroots compositor. Accepted values are
 `silent`, `error`, `info`, and `debug`; the session wrapper defaults to `error`.
 
-For temporary console diagnostics, add the variable to the greetd session command:
+For temporary console diagnostics in a **manual greetd deployment**, the
+session command can set these variables:
 
 ```toml
 [default_session]
 command = "env NOCTALIA_GREETER_LOG=stderr WLR_LOG=info /usr/bin/noctalia-greeter-session"
 ```
 
-greetd does not interpret a bare environment assignment as a command, so keep the explicit `env`. Remove debug logging after diagnosing the problem.
+greetd does not interpret a bare environment assignment as a command, so keep
+the explicit `env`. Managed services validate the installed wrapper command;
+use the package's documented debug/environment controls for those services.
+PAM can discard inherited environment variables. Remove debug logging after
+diagnosing the problem.
+
+## Preparation and recovery
+
+### Preparation refuses startup
+
+A dedicated integration checks the installation before launching graphics.
+Read the exact error in the selected service's log:
+
+- Missing account, PAM policy, executable or assets: check that the package and
+  its dependencies are fully installed. Use the package's account/PAM setup;
+  an arbitrary new greeter account or generic PAM edit can hide the actual issue.
+- Account/group or state ownership conflict: compare `[default_session].user`
+  with that account's actual primary group and the reported path's owner.
+  Existing ownership needs deliberate migration; initialization preserves files
+  and declarative symlink targets.
+- Conflicting `GREETER_USER` or `GREETD_CONFIG`: review old overrides against
+  the package-selected deployment. Managed helpers use the same selected config
+  outside the service environment too.
+- VT mismatch: keep the selected config and service's terminal/getty setup
+  consistent, with one display manager selected.
+
+For an incomplete manual installation, follow
+[state initialization](installation.md#initialize-greeter-state). That helper
+creates missing state; it does not repair ownership, invalid settings or PAM.
+
+### Return to the previous display manager
+
+From a TTY, record the failure logs and restore your previous service selection.
+On systemd, disable Noctalia:
+
+```sh
+sudo systemctl disable noctalia-greeter.service
+```
+
+Run `sudo systemctl enable` followed by the previous manager's unit name you
+recorded during installation, then reboot.
+
+For OpenRC, restore the previous runlevel/display-manager selection. For runit
+and dinit, use the distribution's console cutover procedure; enabling a service
+can start it immediately. On NixOS, boot a previous generation, correct the
+declarative selection, then rebuild for the next boot. Keep existing greeter
+configuration and state while investigating.
+
+### Manual PAM repair
+
+Use the distribution's greetd PAM/session policy, including any included stacks
+and separate greeter/authenticated-session roles. Native packages and NixOS
+should supply that integration. Check the platform's session/runtime provider
+when login succeeds but the desktop lacks its runtime directory or session.
+
+For a source installation whose policy needs the generic systemd/elogind
+adjustment, inspect the script before running it:
+
+```sh
+sudo ./scripts/setup_greetd_pam.sh
+```
+
+It edits PAM and is an advanced repair tool. The broader
+`setup_greeter_system.sh` also runs that adjustment and initializes missing
+state. Neither is a normal package-install requirement; ownership conflicts
+and administrator-managed policy need explicit handling.
 
 ## Startup and display
 
@@ -51,9 +133,10 @@ greetd does not interpret a bare environment assignment as a command, so keep th
 
 Check the logs first. Confirm that `/var/lib/noctalia-greeter` exists, is mode `0750`, and is owned by the account configured as greetd's greeter user. Also verify that the greeter package's required `assets/` tree was installed.
 
-Follow [greeter state initialization](installation.md#initialize-greeter-state), including the tmpfiles override if greetd uses a custom greeter account. After resolving ownership conflicts, run `sudo noctalia-greeter-apply-appearance --setup-system` to create missing state. It preserves existing configuration, symlinks and permissions; repair invalid settings separately. Whether reinstalling a package performs setup depends on the distribution's packaging.
-
-For a source checkout, `sudo ./scripts/setup_greeter_system.sh` includes its PAM adjustment; `just setup-log-dir` runs missing-state initialization without repairing ownership or editing PAM. Follow your distribution's PAM integration and setup procedure. See [Installation](installation.md#3-configure-greetd).
+If the package has startup preparation, resolve its reported error first.
+Manual installations can use [state initialization](installation.md#initialize-greeter-state).
+It preserves existing configuration, symlinks and permissions. Review a legacy
+tmpfiles rule only if one is installed for a different account.
 
 ### Black screen after reboot
 
@@ -105,7 +188,8 @@ The greetd `command` must use the full installed path to `noctalia-greeter-sessi
 command -v noctalia-greeter-session
 ```
 
-Update `/etc/greetd/config.toml` as shown in [Configure greetd](installation.md#3-configure-greetd).
+Check the config selected by your service. For a manual installation, see
+[manual greetd configuration](installation.md#manual-greetd-configuration).
 
 ### Runtime directory is not owned by the greeter
 
@@ -125,7 +209,7 @@ expected PID. For a nested preview, use `WLR_BACKENDS=wayland just run-local`.
 
 ### `WAYLAND_DISPLAY is not set`
 
-greetd must launch `noctalia-greeter-session`, not the `noctalia-greeter` client directly. The session wrapper starts the bundled compositor, which creates `WAYLAND_DISPLAY` before launching the client. Correct the session command in `/etc/greetd/config.toml`.
+greetd must launch `noctalia-greeter-session`, not the `noctalia-greeter` client directly. The session wrapper starts the bundled compositor, which creates `WAYLAND_DISPLAY` before launching the client. Check the session command in the config selected by your service.
 
 ### Wrong size or only one monitor looks right
 

@@ -6,9 +6,13 @@ sidebar:
 ---
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
-For most users, the shortest path is to install a distribution package, point
-greetd at the installed session wrapper, and then switch display managers. The
-steps below put those changes in the order they should be made.
+Install the package, select the login service it provides, and reboot. A package
+with complete greetd integration prepares the account, configuration, PAM and
+state; skip the manual setup sections when yours does this.
+
+Packages differ. Use the service named by your package's instructions:
+`noctalia-greeter` for a dedicated integration, or `greetd` when the package
+configures greetd's existing service.
 
 ## 1. Check prerequisites and choose an installation method
 
@@ -21,10 +25,11 @@ Choose the method for your system:
   CachyOS, KaOS, Fedora, openSUSE, Debian, or Ubuntu.
 - [Build from source](building-from-source.md) if no package is available.
 - Follow the separate [NixOS declarative setup](#nixos-declarative-setup) on
-  NixOS. Do not follow the imperative service steps in sections 3–6.
+  NixOS. It manages greetd declaratively; skip sections 3–6.
 
-Sections 3–6 assume systemd. With another init system, configure greetd in
-section 3, then skip to [Other init systems](#other-init-systems).
+The service-selection steps cover systemd, OpenRC, runit and dinit. Use the init
+system your distribution runs; an installed service-management command does not
+identify the active init.
 
 :::note[Package ownership]
 The Noctalia team maintains the source build, project flake, and
@@ -36,8 +41,8 @@ installing from it.
 
 ## 2. Install Noctalia Greeter
 
-Use one of the package options below. After it finishes, continue to
-[Configure greetd](#3-configure-greetd).
+Use one of the package options below, then
+[choose the service](#3-choose-the-service-provided-by-your-package).
 
 ### Arch Linux
 
@@ -58,9 +63,10 @@ paru -S noctalia-greeter-git
 ```
 
 The development package replaces the stable package. Both use the same greetd
-session wrapper and state directory. These packages leave greetd's
-configuration, PAM stack, and service management to you. After an upgrade,
-restart greetd when you are ready to use the new binaries.
+session wrapper and state directory. Check the installed package's setup notes
+for its greetd integration. If it supplies only the greeter binaries, follow
+[manual setup](#manual-greetd-configuration). Apply upgrades to the running login
+service when you are ready to restart it or reboot.
 
 Optional packages are `polkit` for appearance-sync authorization and
 `xorg-xinit` for X11 sessions. `noctalia-git` also satisfies the optional
@@ -162,146 +168,126 @@ sudo apt install noctalia-greeter
 ```
 </TabItem>
 </Tabs>
-## 3. Configure greetd
 
-If using the Debian or Ubuntu packages, `greetd` will have already been
-configured, so skip this step and proceed to
-[Replace the current display manager safely](#4-replace-the-current-display-manager-safely).
+## 3. Choose the service provided by your package
 
-greetd must launch **`noctalia-greeter-session`**, not the
-`noctalia-greeter` executable. Find the wrapper installed on your system:
+| Package setup | Service to select | Additional setup |
+| --- | --- | --- |
+| Dedicated Noctalia integration | `noctalia-greeter` | Use its packaged config and account/state/PAM setup. |
+| Package already configures greetd for Noctalia | `greetd` | Keep that configuration. |
+| Greeter binaries only, or a default source build | `greetd` | Complete [manual configuration](#manual-greetd-configuration) first. |
 
-```sh
-command -v noctalia-greeter-session
-```
+Use a dedicated service only when your package provides and documents it.
+Installing the binaries alone does not select a login manager. Keep one selected
+service, including when changing between stock greetd and the dedicated Noctalia
+service.
 
-Open `/etc/greetd/config.toml` and merge the following values into its existing
-`[default_session]` section. Do not blindly overwrite an existing greetd
-configuration:
-
-```toml
-[default_session]
-command = "/usr/bin/noctalia-greeter-session"
-user = "greeter"
-```
-
-Replace `command` with the full path reported above. Distribution packages
-commonly install it under `/usr/bin`; the path may differ for another prefix.
-Keep the existing greeter account if your configuration uses a user other than
-`greeter`.
-
-The session wrapper creates `/tmp/noctalia-runtime-<uid>` with mode `0700` for
-that account. It reuses an existing real directory owned by the same UID,
-restoring its mode to `0700`. A symlink, plain file or directory owned by another
-UID stops startup before the compositor launches. The wrapper clears inherited
-`WAYLAND_DISPLAY` and starts a private compositor session.
-
-Some packages configure greetd automatically. In that case, verify that the
-existing `command` points to `noctalia-greeter-session` and leave the rest of
-the configuration intact.
-
-### Initialize greeter state
-
-Some packages and declarative modules prepare greeter state automatically.
-If yours does, verify its configured account and state directory. Otherwise,
-initialize the state after configuring greetd's session user. Packages using a
-dedicated Noctalia deployment resolve the account from that deployment's greetd
-config, including when a helper runs outside the login service.
-
-The shipped tmpfiles rule creates `/var/lib/noctalia-greeter` with mode `0750`
-and ownership `greeter:greeter` on systems that process it. If greetd uses a
-different greeter account, create `/etc/tmpfiles.d/noctalia-greeter.conf` with
-this line, replacing `ACCOUNT` and `GROUP` with that account's name and primary
-group:
-
-```text
-d /var/lib/noctalia-greeter 0750 ACCOUNT GROUP -
-```
-
-On systemd, apply the override so the directory has the right owner now and
-after reboot:
-
-```sh
-sudo systemd-tmpfiles --create noctalia-greeter.conf
-```
-
-Create missing configuration files:
-
-```sh
-sudo noctalia-greeter-apply-appearance --setup-system
-```
-
-This creates missing state without editing PAM. New directories use mode `0750`
-and new files use `0644`, owned by the greeter account and its actual primary
-group. Existing files, permissions and root-controlled declarative symlinks are
-preserved, including configuration with errors. Repair invalid settings using
-the greeter's diagnostics. For older installations, missing `sync.toml` is left
-to the runtime loader so initialization does not block its existing migration.
-
-Changing accounts requires deliberate ownership migration; setup reports
-conflicting ownership instead of taking existing state over. Update the tmpfiles
-override and ownership of the state directory and account-owned mutable files,
-preserving administrator-managed configuration and symlink targets. Existing
-state-directory ownership takes precedence over greetd's configuration in this
-legacy helper. Select the intended account explicitly when initializing it:
-
-```sh
-sudo env GREETER_USER=ACCOUNT noctalia-greeter-apply-appearance --setup-system
-```
+A dedicated integration normally uses `/etc/greetd/noctalia-greeter.toml`;
+stock greetd commonly uses `/etc/greetd/config.toml` or `/etc/greetd/greetd.conf`.
+Your package may select another path. Use the config chosen by that service.
+These are greetd's session settings, separate from the greeter's UI settings in
+`/var/lib/noctalia-greeter/greeter.toml`.
 
 ## 4. Replace the current display manager safely
 
-:::caution
-Changing display managers can stop the graphical login immediately. Before
-continuing, switch to a TTY or keep another root-capable shell open so you can
-recover if greetd does not start.
-:::
+Keep access to a working TTY or another root-capable shell, and record the
+current display manager's service name and boot selection for recovery.
+Deselect it before selecting the new one; two login managers can compete for
+the same VT and display devices. Use the package's display-manager selector
+when it provides one.
 
-On a systemd distribution, first identify the display manager currently behind
-the `display-manager.service` alias:
+For systemd and standalone OpenRC services, the next section changes the boot
+selection and leaves the current desktop running until reboot. runit and dinit
+activation can start a service immediately; make those initial changes from a
+TTY using your package's documented cutover procedure.
+
+<a id="5-enable-greetd"></a>
+
+## 5. Enable the selected service
+
+The commands below use our default service name, `noctalia-greeter`. Packages
+that configure stock greetd use `greetd`; NixOS follows its declarative section.
+Deselect your previous display manager first, unless this same service already
+runs Noctalia.
+
+<Tabs>
+<TabItem label="systemd">
+Identify the real unit behind the current alias:
 
 ```sh
 systemctl status display-manager.service
 ```
 
-Service unit names vary. The actual unit may be `gdm.service`, `sddm.service`,
-`lightdm.service`, or something else. Disable the unit shown on your system;
-do not copy one of these examples without checking:
+Run `sudo systemctl disable` followed by the existing manager's unit name shown
+there, then enable Noctalia for the next boot:
 
 ```sh
-sudo systemctl disable --now UNIT.service
+sudo systemctl enable noctalia-greeter.service
 ```
 
-If no other display manager is installed or enabled, there is nothing to
-disable. Do not leave another display manager enabled alongside greetd: both
-can compete for the login screen on the next boot.
-
-## 5. Enable greetd
-
-After the previous display manager is disabled, enable and start greetd:
+If enablement reports a conflicting display-manager alias, check the old
+selection before retrying. These commands do not stop or start the live service;
+[systemctl's enable/disable operations](https://www.freedesktop.org/software/systemd/man/latest/systemctl.html#Unit%20File%20Commands)
+change its boot selection without `--now`.
+</TabItem>
+<TabItem label="OpenRC">
+Check the current runlevel services with `rc-update show`. Remove the previous
+manager using `sudo rc-update del` followed by its service name and runlevel,
+then add Noctalia to `default`:
 
 ```sh
-sudo systemctl enable --now greetd
+sudo rc-update add noctalia-greeter default
 ```
+
+[rc-update](https://github.com/OpenRC/openrc/blob/master/man/rc-update.8)
+changes runlevel membership. Keep the current desktop running and reboot after
+selection. Some distributions use a shared display-manager selector; configure
+that selector according to the package's instructions.
+</TabItem>
+<TabItem label="runit">
+Use the service directories documented by your package. Adding a service to
+the active supervision tree can start it immediately; the
+[Void service handbook](https://docs.voidlinux.org/config/services/index.html)
+illustrates this behavior, but directory layouts vary between distributions.
+
+From a TTY, stop and deselect the previous display manager, then enable the
+`noctalia-greeter` service using the distribution's service-directory mechanism.
+Ensure its required session, seat and logging services are enabled too. Check it
+with:
+
+```sh
+sudo sv status noctalia-greeter
+```
+
+Reboot after the cutover to verify normal startup.
+</TabItem>
+<TabItem label="dinit">
+Use the package's documented offline selection procedure when available.
+Ordinary [dinitctl enable](https://davmac.org/projects/dinit/man-pages-html/dinitctl.8.html)
+can start a service when its boot target is active.
+
+To make the initial switch from a TTY, stop and deselect the previous display
+manager, then enable Noctalia:
+
+```sh
+sudo dinitctl -s enable noctalia-greeter
+```
+
+This can start Noctalia immediately. Reboot afterward to verify normal startup.
+</TabItem>
+</Tabs>
 
 ## 6. Reboot and verify
-
-Reboot to confirm greetd starts cleanly:
 
 ```sh
 sudo reboot
 ```
 
-The Noctalia Greeter login screen should appear and list the desktop sessions
-installed on the system. If it does not, return to the TTY or root shell you
-kept available and inspect greetd:
-
-```sh
-systemctl status greetd
-```
-
-See [Troubleshooting](troubleshooting.md) for recovery steps and logging
-details.
+Confirm that the login screen appears, lists your installed desktop sessions,
+and lets you log in and log out back to the greeter. Check the selected service
+using [status and logs](troubleshooting.md#logging) if startup fails.
+[Recovery instructions](troubleshooting.md#return-to-the-previous-display-manager)
+help restore the previous login manager.
 
 ## NixOS declarative setup
 
@@ -309,8 +295,8 @@ NixOS users should configure both the package and display-manager selection in
 their system configuration. Do not use the imperative systemd cutover from
 sections 4–5. Keep a TTY or another root-capable shell available while applying
 the change. Remove or disable any other display-manager module in the same
-configuration, enable exactly one Noctalia Greeter module, and rebuild the
-system through the normal NixOS workflow.
+configuration and choose either the nixpkgs module or the project flake module
+below.
 
 ### nixpkgs module
 
@@ -365,11 +351,22 @@ services.displayManager.noctalia-greeter = {
 The project module enables greetd, AccountsService, and Polkit, and configures
 greetd to launch the packaged `noctalia-greeter-session`. It prepares missing
 state before startup using the selected account's actual primary group, and
-reports existing ownership conflicts without taking the files over. The two modules use
-different option paths and cursor-theme interfaces, so enable only one.
+reports existing ownership conflicts without taking the files over. The project
+module replaces the nixpkgs module. Both use
+`services.displayManager.noctalia-greeter`; their extra options can differ.
 
-Rebuild and reboot through the normal NixOS workflow to verify that the greeter
-starts and lists the installed desktop sessions.
+For the initial display-manager change, use your usual configuration/flake
+arguments with `boot` to build the next boot configuration:
+
+```sh
+sudo nixos-rebuild boot
+sudo reboot
+```
+
+The [boot action](https://nixos.org/manual/nixos/stable/#sec-changing-config)
+applies the new login selection at reboot. Verify login and logout, then
+continue using your usual NixOS configuration workflow. If startup fails, boot a
+previous generation and correct the display-manager selection declaratively.
 
 ## GNU Guix declarative setup
 
@@ -435,26 +432,98 @@ An example `services` section of the system configuration would look something l
 
 ## Build from source
 
-If no package is available for your distribution, follow
-[Building from source](building-from-source.md). After installing, return to
-[Configure greetd](#3-configure-greetd) to complete the setup.
+Follow [Building from source](building-from-source.md), then complete
+[manual greetd configuration](#manual-greetd-configuration) for a default build.
 
-## Other init systems
+<a id="3-configure-greetd"></a>
 
-Disable any other display manager through your init system before enabling its
-greetd service. Service setup varies by distribution.
+## Manual greetd configuration
 
-On runit, restart greetd after changing `/etc/greetd/config.toml`:
+Use this section for a binaries-only package, a default source build or an
+existing custom greetd deployment. Packages/modules that already configure
+Noctalia can proceed with their selected service.
 
-```sh
-sudo sv restart greetd
-```
-
-On systemd, restart greetd after later configuration changes with:
+Find the installed wrapper:
 
 ```sh
-sudo systemctl restart greetd
+command -v noctalia-greeter-session
 ```
+
+Use the existing unprivileged greeter account supplied by your distribution's
+greetd integration. Its name can differ from `greeter`; keep its account
+properties and actual primary group. Merge the following into the config your
+greetd service uses, replacing the path and `ACCOUNT`:
+
+```toml
+[default_session]
+command = "/usr/bin/noctalia-greeter-session"
+user = "ACCOUNT"
+```
+
+The command must launch the session wrapper. Do not put bare environment
+assignments before it; a custom manual command needing assignments uses `env`.
+Keep the rest of the greetd configuration and the distribution's PAM/session
+policy intact. The wrapper starts a private compositor and uses
+`/tmp/noctalia-runtime-<uid>`; see [runtime-directory diagnostics](troubleshooting.md#runtime-directory-is-not-owned-by-the-greeter)
+if that path prevents startup.
+
+### Initialize greeter state
+
+For a manual integration, initialize missing state after choosing its account:
+
+```sh
+sudo env GREETER_USER=ACCOUNT noctalia-greeter-apply-appearance --setup-system
+```
+
+The helper creates missing state with the account's actual UID/primary GID,
+using mode `0750` for new directories and `0644` for new files. It does not edit
+PAM, rewrite existing settings, replace declarative symlinks or change existing
+ownership. Conflicts require deliberate migration; preserve administrator-owned
+config and symlink targets when correcting affected mutable state.
+
+Packages with startup preparation and the project NixOS module initialize state
+automatically. For a managed package, the account override must match its
+selected greetd config. Optional UI-config errors remain available through the
+greeter's diagnostics.
+
+### Legacy tmpfiles and custom accounts
+
+Some manual/older installs include a tmpfiles rule hardcoded to `greeter:greeter`.
+Check the installed rule if your account differs: it can reset ownership on
+reboot. Override that legacy rule using the actual account and primary group:
+
+```text
+# /etc/tmpfiles.d/noctalia-greeter.conf
+d /var/lib/noctalia-greeter 0750 ACCOUNT GROUP -
+```
+
+On systems using systemd-tmpfiles, apply the corrected rule with
+`sudo systemd-tmpfiles --create noctalia-greeter.conf`. That intentionally updates
+the directory's ownership; review it when migrating accounts. Without tmpfiles,
+the helper above creates missing state. Managed packages supply their own
+matching state setup.
+
+Return to [display-manager selection](#4-replace-the-current-display-manager-safely)
+when manual configuration is ready.
+
+<a id="other-init-systems"></a>
+
+## Apply later changes
+
+Restart the service selected during installation when you are ready to apply
+changes to the login environment. A display-manager restart can interrupt a
+graphical session; use a TTY. These commands use our default dedicated service:
+
+| Init | Restart |
+| --- | --- |
+| systemd | `sudo systemctl restart noctalia-greeter.service` |
+| OpenRC | `sudo rc-service noctalia-greeter restart` |
+| runit | `sudo sv -w 30 restart noctalia-greeter` |
+| dinit | `sudo dinitctl -s restart noctalia-greeter` |
+
+An existing stock-greetd setup uses `greetd` as the service name.
+On NixOS, update the declarative settings and rebuild for the next boot; reboot
+to apply them. See [NixOS setup](#nixos-declarative-setup).
 
 ## Optional next steps
 

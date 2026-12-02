@@ -287,6 +287,9 @@ Managed builds omit the legacy hardcoded state rule. NixOS packages use
 
 Native installation is opt-in. Validate the package's actual init, PAM/session,
 seat and activation integration in a booted VM before shipping it.
+Document the exact service/config selected by your package, next-boot selection
+or TTY cutover, status/log access and rollback. Users of a complete integration
+should not need manual account creation, ownership changes or PAM patching.
 
 ## Greeter session user resolution
 

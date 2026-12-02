@@ -107,32 +107,20 @@ manually managed debug build, use `meson configure build -Doptimization=g` if
 your toolchain warns that fortify requires optimization. Release builds keep
 their existing optimization settings.
 
-After configuring greetd's session user, initialize greeter state with the
-installed helper:
+This default build installs binaries and assets. Complete
+[manual greetd configuration](installation.md#manual-greetd-configuration), then
+select that service using your init system. State initialization uses the
+chosen account's actual primary group and preserves existing files and ownership.
 
-```sh
-sudo noctalia-greeter-apply-appearance --setup-system
-```
+For distribution packaging or a custom native integration, see
+[managed deployment options](../../PACKAGING.md#managed-deployment). They require
+explicit account, PAM, service-directory and prerequisite choices; a plain
+`meson install` does not enable a login service.
 
-See [state initialization](installation.md#initialize-greeter-state) for
-directory ownership and tmpfiles overrides for custom greeter accounts.
-
-The portable setup script also prepares
-`/var/lib/noctalia-greeter/`, `greeter.toml`, and `sync.toml` for the greetd user
-and adjusts greetd's PAM stack for the detected systemd or elogind runtime
-module. Run it when that PAM adjustment is appropriate for your distribution:
-
-```sh
-sudo ./scripts/setup_greeter_system.sh
-```
-
-The state helper above also works on systems without tmpfiles processing,
-where it creates the directory as well. Set `GREETER_USER` explicitly if its
-existing owner differs from the account you intend to use.
-
-Continue with [Configure greetd](installation.md#3-configure-greetd) to merge
-the installed session wrapper into your greetd configuration and complete the
-safe display-manager cutover.
+The source checkout's `just install` also runs the setup script, which edits
+PAM. Use the Meson install command above for installation alone. See
+[manual PAM repair](troubleshooting.md#manual-pam-repair) when that adjustment is
+appropriate for your system.
 
 ## Preview locally
 

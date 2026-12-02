@@ -13,7 +13,8 @@ greetd launches `noctalia-greeter-session`, which starts the bundled wlroots com
 
 1. [Install a distribution package or configure NixOS](installation.md).
 2. If no package is available, [build the greeter from source](building-from-source.md).
-3. If your package or module did not configure greetd, [point it at `noctalia-greeter-session`](installation.md#3-configure-greetd).
+3. [Select the service your package provides](installation.md#3-choose-the-service-provided-by-your-package), then reboot.
+   Packages containing only the binaries use the guide's manual setup; NixOS selects the service declaratively.
 4. [Choose any administrator-controlled defaults](configuration.md), such as the initial user, session, or cursor.
 5. Optionally [sync your Noctalia appearance](sync.md) to the login screen.
 
