@@ -1,5 +1,8 @@
 #pragma once
 
+#include "greeter/greeter_layout.h"
+#include "greeter/widgets/widget_model.h"
+
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -39,6 +42,13 @@ namespace greeter::config {
 
   // Full declarative greeter.toml. UI and Sync never write this file.
   struct GreeterConfigFile {
+    std::optional<GreeterLayoutConfig> layout;
+    // Invalid administrator layout blocks lower-priority Sync inheritance.
+    bool layoutValid = true;
+    // Stored profile metadata; rendering is separate.
+    std::optional<WidgetCollection> widgets;
+    // Parse failures block inheriting a lower-priority widget collection.
+    bool widgetsValid = true;
     std::optional<std::string> sessionDefault;
     // Legacy only: migrated into sync.toml; stripped on greeter.toml write.
     std::optional<std::string> sessionLast;
@@ -95,6 +105,8 @@ namespace greeter::config {
 
   // Sync + UI mutable file (sync.toml). Never managed by Nix. Loses to greeter.toml.
   struct GreeterSyncFile {
+    std::optional<GreeterLayoutConfig> layout;
+    std::optional<WidgetCollection> widgets;
     std::optional<std::string> sessionLast;
     std::optional<std::string> appearanceScheme;
     std::optional<std::string> outputLayout;
@@ -126,8 +138,9 @@ namespace greeter::config {
   [[nodiscard]] GreeterSyncFile loadSync(const std::filesystem::path& path);
   [[nodiscard]] bool writeSync(const std::filesystem::path& path, const GreeterSyncFile& sync);
 
-  // Parse failures are retained for the greeter UI, which can show a useful
-  // on-screen diagnostic instead of silently falling back to defaults.
+  // Diagnostics are retained for the greeter UI until the same path is loaded
+  // again. Each load refreshes only that file's diagnostics, allowing repaired
+  // or removed files to recover without hiding errors from other files.
   void clearConfigDiagnostics();
   [[nodiscard]] const std::vector<ConfigDiagnostic>& configDiagnostics();
 

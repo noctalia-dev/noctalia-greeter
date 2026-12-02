@@ -1,12 +1,17 @@
 #include "greeter/greeter.h"
 
+#include "core/deferred_call.h"
 #include "core/log.h"
 #include "greeter/appearance_config.h"
+#include "greeter/appearance_sync.h"
 #include "greeter/greeter_config_store.h"
 #include "greeter/greeter_preferences.h"
 #include "greeter/greeter_surface.h"
 #include "greeter/greeter_window.h"
+#include "greeter/library_runtime.h"
 #include "greeter/logind_resume.h"
+#include "greeter/resources.h"
+#include "render/core/shared_texture_cache.h"
 #include "render/render_context.h"
 #include "render/text/glyph_registry.h"
 #include "ui/controls/input.h"
@@ -61,7 +66,7 @@ namespace {
   }
 } // namespace
 
-Greeter::Greeter() = default;
+Greeter::Greeter() : m_authController(m_model, m_greetdClient) {}
 
 Greeter::~Greeter() = default;
 
@@ -70,6 +75,9 @@ bool Greeter::initialize(WaylandClient& client) {
   m_initializing = true;
 
   greeter::config::clearConfigDiagnostics();
+  m_model.initialize();
+  m_model.setOnChanged([this](GreeterViewId source, bool selection) { syncModel(source, selection); });
+  m_authController.setOnExitRequested([this]() { m_exitRequested = true; });
 
   const greeter::GreeterPreferences prefs = greeter::loadGreeterPreferences();
 
@@ -80,7 +88,7 @@ bool Greeter::initialize(WaylandClient& client) {
                                                                          : Input::PasswordMaskStyle::CircleFilled
   );
 
-  GlyphRegistry::initialize();
+  initializeGreeterAssets();
 
   m_glSharedContext.initialize(client.display());
 
@@ -88,6 +96,21 @@ bool Greeter::initialize(WaylandClient& client) {
   m_renderContext->initialize(m_glSharedContext);
   if (const auto synced = loadGreeterSyncedAppearance(); synced.has_value() && !synced->fontFamily.empty()) {
     m_renderContext->setTextFontFamily(synced->fontFamily);
+  }
+
+  auto images = greeter::WidgetImageSource::loadInstalled(
+      greeter::appearance::syncedDataDirectory(), prefs.widgets.value_or(greeter::WidgetCollection{})
+  );
+  if (images) {
+    m_widgetImages = std::move(*images);
+    if (!m_widgetImages->empty()) {
+      m_widgetTextureCache = std::make_unique<SharedTextureCache>();
+      m_widgetTextureCache->initialize(&m_glSharedContext);
+    }
+  } else {
+    const auto& issue = images.error().front();
+    m_widgetImageError = issue.path + ": " + issue.message;
+    kLog.warn("{}", m_widgetImageError);
   }
 
   connectGreetd();
@@ -153,13 +176,9 @@ int Greeter::run(WaylandClient& client, const std::atomic<bool>& shutdownRequest
   }
 
   while (!m_exitRequested && !shutdownRequested.load(std::memory_order_relaxed)) {
+    drainGreeterUiWork();
     client.repeatTick();
-
-    for (auto& view : m_views) {
-      if (view.surface->updateClock()) {
-        view.surface->requestLayout();
-      }
-    }
+    updateWidgetMetrics();
 
     if (client.flush() < 0) {
       kLog.error("Wayland flush failed");
@@ -169,50 +188,45 @@ int Greeter::run(WaylandClient& client, const std::atomic<bool>& shutdownRequest
     const int repeatMs = client.repeatPollTimeoutMs();
     const int requestMs = m_greetdClient.requestPollTimeoutMs();
     const int eventTimeoutMs = repeatMs < 0 ? requestMs : requestMs < 0 ? repeatMs : std::min(repeatMs, requestMs);
-    const auto wallNow = std::chrono::system_clock::now().time_since_epoch();
-    const auto wallMilliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(wallNow).count();
-    const auto currentSecondRemainder = (wallMilliseconds % 1000 + 1000) % 1000;
-    const int clockTimeoutMs = 1000 - static_cast<int>(currentSecondRemainder);
-    const int timeoutMs = eventTimeoutMs < 0 ? clockTimeoutMs : std::min(eventTimeoutMs, clockTimeoutMs);
-
     while (wl_display_prepare_read(display) != 0) {
+      drainGreeterUiWork();
       if (wl_display_dispatch_pending(display) < 0) {
         logWaylandDispatchError(display, "dispatch_pending");
         return 1;
       }
     }
 
-    GPollFD glibPoll{};
+    GPollFD glibPoll{.fd = -1, .events = 0, .revents = 0};
     int glibPriority = 0;
-    int pollTimeout = timeoutMs;
+    const int uiTimeout = greeterUiPollTimeoutMs();
+    int pollTimeout = eventTimeoutMs < 0 ? uiTimeout
+        : uiTimeout < 0                  ? eventTimeoutMs
+                                         : std::min(eventTimeoutMs, uiTimeout);
+    if (const int metricsTimeout = widgetMetricsPollTimeoutMs(); metricsTimeout >= 0)
+      pollTimeout = pollTimeout < 0 ? metricsTimeout : std::min(pollTimeout, metricsTimeout);
     if (resumeMonitor.active()) {
       resumeMonitor.prepareDispatch(glibPriority, glibPoll, pollTimeout);
     }
 
-    pollfd pfds[3]{};
-    pfds[0].fd = wl_display_get_fd(display);
-    pfds[0].events = POLLIN;
-    int pollCount = 1;
-
+    std::vector<pollfd> pfds{
+        {.fd = wl_display_get_fd(display), .events = POLLIN, .revents = 0},
+        {.fd = DeferredCall::wakeFd(), .events = POLLIN, .revents = 0},
+    };
     int glibIndex = -1;
     if (glibPoll.fd >= 0) {
-      glibIndex = pollCount;
-      pfds[pollCount].fd = glibPoll.fd;
-      pfds[pollCount].events = static_cast<short>(glibPoll.events);
+      glibIndex = static_cast<int>(pfds.size());
+      pfds.push_back({.fd = glibPoll.fd, .events = static_cast<short>(glibPoll.events), .revents = 0});
       glibPoll.revents = 0;
-      ++pollCount;
     }
-
     int greetdIndex = -1;
     const int greetdFd = m_greetdClient.fd();
     if (greetdFd >= 0) {
-      greetdIndex = pollCount;
-      pfds[pollCount].fd = greetdFd;
-      pfds[pollCount].events = POLLIN;
-      ++pollCount;
+      greetdIndex = static_cast<int>(pfds.size());
+      pfds.push_back({.fd = greetdFd, .events = POLLIN, .revents = 0});
     }
+    const auto textureIndex = m_widgetTextureCache ? m_widgetTextureCache->addPollFds(pfds) : pfds.size();
 
-    const int pollResult = poll(pfds, static_cast<nfds_t>(pollCount), pollTimeout);
+    const int pollResult = poll(pfds.data(), static_cast<nfds_t>(pfds.size()), pollTimeout);
     if (pollResult > 0) {
       if (glibIndex >= 0 && pfds[glibIndex].revents != 0) {
         glibPoll.revents = pfds[glibIndex].revents;
@@ -224,18 +238,22 @@ int Greeter::run(WaylandClient& client, const std::atomic<bool>& shutdownRequest
         wl_display_cancel_read(display);
       }
       if (greetdIndex >= 0 && (pfds[greetdIndex].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
-        onGreetdReadable();
+        m_authController.onGreetdReadable();
       }
     } else {
       wl_display_cancel_read(display);
     }
 
+    if (m_widgetTextureCache)
+      m_widgetTextureCache->dispatch(pfds, textureIndex);
+
     // A readable reply at the deadline wins because it was drained above and
     // disarmed the watchdog before this check.
     if (const auto timeout = m_greetdClient.timedOutRequest()) {
-      onGreetdTimeout(*timeout);
+      m_authController.onGreetdTimeout(*timeout);
     }
 
+    drainGreeterUiWork();
     if (wl_display_dispatch_pending(display) < 0) {
       logWaylandDispatchError(display, "dispatch_pending");
       return 1;
@@ -243,6 +261,36 @@ int Greeter::run(WaylandClient& client, const std::atomic<bool>& shutdownRequest
   }
 
   return 0;
+}
+
+void Greeter::updateWidgetMetrics() {
+  greeter::CpuRamDemand demand;
+  for (const auto& view : m_views)
+    demand.merge(view.surface->widgetMetricDemand());
+  const auto now = std::chrono::steady_clock::now();
+  if (demand != m_widgetMetricDemand) {
+    m_widgetMetricDemand = demand;
+    m_widgetMetrics.setDemand(demand);
+    m_nextWidgetMetrics = demand == greeter::CpuRamDemand{} ? std::nullopt : std::make_optional(now);
+  }
+  if (!m_nextWidgetMetrics || now < *m_nextWidgetMetrics)
+    return;
+  const auto& snapshot = m_widgetMetrics.sample();
+  m_nextWidgetMetrics = now + std::chrono::seconds(1);
+  for (const auto& view : m_views)
+    view.surface->setWidgetMetrics(snapshot);
+}
+
+int Greeter::widgetMetricsPollTimeoutMs() const {
+  if (!m_nextWidgetMetrics)
+    return -1;
+  return static_cast<int>(
+      std::max(
+          std::chrono::milliseconds::zero(),
+          std::chrono::ceil<std::chrono::milliseconds>(*m_nextWidgetMetrics - std::chrono::steady_clock::now())
+      )
+          .count()
+  );
 }
 
 void Greeter::syncOutputWindows() {
@@ -259,6 +307,7 @@ void Greeter::syncOutputWindows() {
   struct TargetOutput {
     wl_output* output = nullptr;
     std::string name;
+    std::string identifier;
     std::optional<WaylandOutputLayout> layout;
   };
   std::vector<TargetOutput> targets;
@@ -268,6 +317,7 @@ void Greeter::syncOutputWindows() {
           TargetOutput{
               .output = output->output,
               .name = output->name,
+              .identifier = output->stableIdentifier(),
               .layout = m_client->logicalLayoutForOutput(output->output),
           }
       );
@@ -287,9 +337,7 @@ void Greeter::syncOutputWindows() {
       ++it;
       continue;
     }
-    if (m_authSurface == it->surface.get()) {
-      markGreetdUnavailable("Login interrupted after the display configuration changed. Restart greetd.");
-    }
+    m_authController.onViewRemoved(it->surface->viewId());
     if (m_activeSurface == it->surface.get()) {
       m_activeSurface = nullptr;
     }
@@ -308,25 +356,21 @@ void Greeter::syncOutputWindows() {
     }
 
     View view;
-    view.surface = std::make_unique<GreeterSurface>();
-    view.surface->setGreetdClient(&m_greetdClient);
-    view.surface->setOnExitRequested([this]() { m_exitRequested = true; });
-    view.surface->setOnStateChanged([this](GreeterSurface* source) { syncStateFrom(source); });
-    view.surface->setOnUserSelectionRequested([this]() {
-      return m_authSurface == nullptr || m_authSurface->cancelAuthentication();
-    });
-    view.surface->setOnAuthBeginRequested([this](GreeterSurface* source) { return claimAuthSurface(source); });
-    view.surface->setOnAuthEnded([this](GreeterSurface* source) { releaseAuthSurface(source); });
-    view.surface->setOnGreetdTransportError([this](const GreetdError& error) { onGreetdTransportError(error); });
+    view.surface = std::make_unique<GreeterSurface>(m_model, m_authController, m_nextViewId++);
+    view.surface->setWidgetImages(
+        {.source = m_widgetImages ? &*m_widgetImages : nullptr,
+         .cache = m_widgetTextureCache.get(),
+         .backend = &m_renderContext->backend()},
+        m_widgetImageError
+    );
+    view.surface->setBoundOutputName(targets[index].name);
+    view.surface->setOutputIdentifier(targets[index].identifier);
     view.surface->initialize(m_renderContext.get());
-    view.surface->setSharedAuthBlocked(m_authSurface != nullptr);
-    if (m_greetdUnavailable) {
-      view.surface->setGreetdUnavailable("Login service is unavailable. Restart greetd.");
-    }
 
     view.window = std::make_unique<GreeterWindow>(*m_client, m_glSharedContext, *m_renderContext, *view.surface);
     view.surface->setWindow(view.window.get());
 
+    view.window->bindOutput(targets[index].output);
     if (!view.window->createSurface()) {
       kLog.error("failed to create greeter window");
       m_syncingOutputWindows = false;
@@ -337,10 +381,6 @@ void Greeter::syncOutputWindows() {
     view.surface->setBoundOutputName(targets[index].name);
     view.output = targets[index].output;
     kLog.info("greeter view for output '{}'", targets[index].name.empty() ? "?" : targets[index].name.c_str());
-
-    if (!m_views.empty()) {
-      view.surface->mirrorStateFrom(*m_views.front().surface);
-    }
 
     m_views.insert(m_views.begin() + static_cast<std::ptrdiff_t>(index), std::move(view));
     createdView = true;
@@ -386,6 +426,8 @@ void Greeter::syncOutputWindows() {
   for (std::size_t i = 0; i < targets.size(); ++i) {
     m_views[i].window->bindOutput(targets[i].output);
     m_views[i].surface->setBoundOutputName(targets[i].name);
+    m_views[i].surface->setOutputIdentifier(targets[i].identifier);
+    m_views[i].surface->setKeyboardLayoutName(m_client->connection().currentKeyboardLayoutName());
     m_views[i].surface->setWallpaperSpanParams(greeter::computeWallpaperSpanParams(spanOutputs, i));
     m_views[i].window->matchOutputLogicalSize();
     if (m_sceneReady) {
@@ -416,14 +458,9 @@ void Greeter::setActiveSurface(GreeterSurface* surface) {
   }
 }
 
-void Greeter::syncStateFrom(const GreeterSurface* source) {
-  if (source == nullptr) {
-    return;
-  }
+void Greeter::syncModel(GreeterViewId source, bool selection) {
   for (auto& view : m_views) {
-    if (view.surface.get() != source) {
-      view.surface->mirrorStateFrom(*source);
-    }
+    view.surface->syncModel(selection && view.surface->viewId() != source);
   }
 }
 
@@ -454,73 +491,7 @@ void Greeter::connectGreetd() {
 
   if (!m_greetdClient.connect(path)) {
     kLog.error("failed to connect to greetd at {}", path);
-    m_greetdUnavailable = true;
-  }
-}
-
-void Greeter::onGreetdTimeout(const GreetdRequestTimeout& timeout) {
-  kLog.error(
-      "greetd request '{}' timed out after {} ms", greetdRequestTypeName(timeout.request), timeout.elapsed.count()
-  );
-
-  // The greetd auth worker may have died while its parent is still holding the
-  // session lock. Do not send cancel, reconnect, or exit: none can recover that
-  // daemon state, and exiting would leave the VT without a greeter.
-  markGreetdUnavailable("Login service stopped responding. Restart greetd.");
-}
-
-void Greeter::onGreetdTransportError(const GreetdError& error) {
-  kLog.error("greetd transport failed: {}", error.description);
-  markGreetdUnavailable("Login service connection failed. Restart greetd.");
-}
-
-void Greeter::markGreetdUnavailable(const std::string_view reason) {
-  m_greetdClient.disconnect();
-  m_greetdUnavailable = true;
-  m_authSurface = nullptr;
-  for (auto& view : m_views) {
-    if (view.surface) {
-      view.surface->setGreetdUnavailable(reason);
-    }
-  }
-}
-
-bool Greeter::claimAuthSurface(GreeterSurface* surface) {
-  if (surface == nullptr || m_greetdUnavailable) {
-    return false;
-  }
-  if (m_authSurface != nullptr && m_authSurface != surface) {
-    return false;
-  }
-  m_authSurface = surface;
-  for (auto& view : m_views) {
-    view.surface->setSharedAuthBlocked(view.surface.get() != surface);
-  }
-  return true;
-}
-
-void Greeter::releaseAuthSurface(GreeterSurface* surface) {
-  if (surface == nullptr || m_authSurface != surface) {
-    return;
-  }
-  m_authSurface = nullptr;
-  for (auto& view : m_views) {
-    view.surface->setSharedAuthBlocked(false);
-  }
-}
-
-void Greeter::onGreetdReadable() {
-  // The owner persists through cancellation, even after authInProgress() is
-  // cleared, so its final ack is still correlated with the right surface.
-  GreeterSurface* target = m_authSurface;
-  if (target == nullptr) {
-    target = m_activeSurface;
-  }
-  if (target == nullptr && !m_views.empty()) {
-    target = m_views.front().surface.get();
-  }
-  if (target != nullptr) {
-    target->onGreetdReadable();
+    m_authController.setUnavailable("Login service is unavailable. Restart greetd.");
   }
 }
 
@@ -546,7 +517,7 @@ void Greeter::setupInputCallbacks(WaylandClient& client) {
     case PointerEvent::Type::Button:
       setActiveSurface(view->surface.get());
       onPointerMotion(*view->window, event.sx, event.sy);
-      onPointerButton(*view->window, event.sx, event.sy, event.button, event.state != 0);
+      onPointerButton(*view->window, event.sx, event.sy, event.button, event.pressed);
       break;
     case PointerEvent::Type::Axis:
       setActiveSurface(view->surface.get());
@@ -557,6 +528,10 @@ void Greeter::setupInputCallbacks(WaylandClient& client) {
     }
   });
 
+  client.connection().setKeyboardLayoutChangeCallback([this] {
+    for (auto& view : m_views)
+      view.surface->setKeyboardLayoutName(m_client->connection().currentKeyboardLayoutName());
+  });
   client.setKeyboardEventCallback([this](const KeyboardEvent& event) {
     onKeyboardEvent(event.sym, event.utf32, event.modifiers, event.pressed, event.preedit);
   });

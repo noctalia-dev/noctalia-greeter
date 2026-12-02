@@ -1,6 +1,10 @@
 #pragma once
 
 #include "greetd/greetd_client.h"
+#include "greeter/greeter_auth_controller.h"
+#include "greeter/greeter_model.h"
+#include "greeter/widgets/cpu_ram_provider.h"
+#include "greeter/widgets/widget_image_source.h"
 #include "render/gl_shared_context.h"
 
 #include <atomic>
@@ -12,6 +16,7 @@
 #include <string_view>
 #include <vector>
 
+class SharedTextureCache;
 class GreeterSurface;
 class GreeterWindow;
 class RenderContext;
@@ -43,15 +48,11 @@ private:
   };
 
   void connectGreetd();
-  void onGreetdReadable();
-  void onGreetdTimeout(const GreetdRequestTimeout& timeout);
-  void onGreetdTransportError(const GreetdError& error);
-  void markGreetdUnavailable(std::string_view reason);
-  [[nodiscard]] bool claimAuthSurface(GreeterSurface* surface);
-  void releaseAuthSurface(GreeterSurface* surface);
+  void updateWidgetMetrics();
+  int widgetMetricsPollTimeoutMs() const;
   void setupInputCallbacks(WaylandClient& client);
   void syncOutputWindows();
-  void syncStateFrom(const GreeterSurface* source);
+  void syncModel(GreeterViewId source, bool selection);
   void setActiveSurface(GreeterSurface* surface);
   [[nodiscard]] View* viewForWindow(GreeterWindow& window) noexcept;
   [[nodiscard]] View* viewForSurface(wl_surface* surface) noexcept;
@@ -59,10 +60,18 @@ private:
   WaylandClient* m_client = nullptr;
   GlSharedContext m_glSharedContext;
   std::unique_ptr<RenderContext> m_renderContext;
-  std::vector<View> m_views;
+  std::optional<greeter::WidgetImageSource> m_widgetImages;
+  std::unique_ptr<SharedTextureCache> m_widgetTextureCache;
+  std::string m_widgetImageError;
+  GreeterModel m_model;
   GreetdClient m_greetdClient;
+  GreeterAuthController m_authController;
+  std::vector<View> m_views;
+  greeter::CpuRamProvider m_widgetMetrics;
+  greeter::CpuRamDemand m_widgetMetricDemand;
+  std::optional<std::chrono::steady_clock::time_point> m_nextWidgetMetrics;
+  GreeterViewId m_nextViewId = 1;
   GreeterSurface* m_activeSurface = nullptr;
-  GreeterSurface* m_authSurface = nullptr;
 
   std::string m_defaultUsername;
   bool m_exitRequested = false;
@@ -70,5 +79,4 @@ private:
   bool m_initializing = false;
   bool m_pendingOutputSync = false;
   bool m_syncingOutputWindows = false;
-  bool m_greetdUnavailable = false;
 };

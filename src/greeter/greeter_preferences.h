@@ -21,7 +21,24 @@ namespace greeter {
     RandomIcons,
   };
 
+  struct DefaultClockOverrides {
+    ComponentPlacement placement;
+    std::optional<std::string> timeFormat, dateFormat;
+    std::optional<float> timeFontSize, dateFontSize;
+  };
+  struct GreeterWidgetProfile {
+    std::vector<WidgetInstance> instances;
+    bool placeDefaultClocks = false;
+  };
+  inline constexpr std::string_view kDefaultTimeWidget = "greeter-default-clock";
+  inline constexpr std::string_view kDefaultDateWidget = "greeter-default-date";
+
   struct GreeterPreferences {
+    GreeterLayoutConfig layout;
+    // Whole administrator collection wins over Sync, including defaults/empty.
+    std::optional<WidgetCollection> widgets;
+    bool administratorWidgets = false;
+    std::optional<DefaultClockOverrides> defaultClockOverrides;
     std::optional<std::string> defaultSession;
     std::optional<std::string> defaultUser;
     std::optional<std::string> session;
@@ -37,18 +54,24 @@ namespace greeter {
     std::optional<std::string> powerButtonsPosition;
     std::optional<std::string> schemeSelectorPosition;
     bool clockEnabled = true;
-    std::string clockPosition = "above-panel";
+    std::string clockPosition = "center-left";
     std::string clockTimeFormat = "{:%H:%M}";
     std::string clockDateFormat = "%A, %x";
     // Font sizes in logical pixels before UI scaling.
-    float clockTimeFontSize = 48.0f;
-    float clockDateFontSize = 14.0f;
+    float clockTimeFontSize = 112.0f;
+    float clockDateFontSize = 19.0f;
   };
 
   [[nodiscard]] std::filesystem::path greeterConfPath();
   [[nodiscard]] std::filesystem::path greeterSyncPath();
 
   [[nodiscard]] GreeterPreferences loadGreeterPreferences();
+  GreeterWidgetProfile resolveGreeterWidgetProfile(
+      const GreeterPreferences& prefs, std::string_view connector = {}, std::string_view identifier = {}
+  );
+  [[nodiscard]] GreeterLayoutConfig effectiveGreeterLayout(
+      const GreeterPreferences& prefs, std::string_view connector = {}, std::string_view identifier = {}
+  );
   // Persists [session].last and [appearance].scheme to sync.toml only.
   [[nodiscard]] bool saveGreeterPreferences(const GreeterPreferences& prefs);
 
@@ -60,6 +83,9 @@ namespace greeter {
   struct GreeterSyncAppearanceUpdate {
     config::GreeterTomlAppearance appearance;
     bool replaceSession = true;
+    // Absence preserves Sync; engaged empty/default snapshots reset that section.
+    std::optional<GreeterLayoutConfig> layout;
+    std::optional<WidgetCollection> widgets;
     std::optional<std::string> sessionPowerSuspend;
     std::optional<std::string> sessionPowerReboot;
     std::optional<std::string> sessionPowerShutdown;

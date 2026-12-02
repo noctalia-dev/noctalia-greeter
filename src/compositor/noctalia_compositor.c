@@ -48,6 +48,7 @@
 #include <wlr/types/wlr_switch.h>
 #include <wlr/types/wlr_touch.h>
 #include <wlr/types/wlr_viewporter.h>
+#include <wlr/types/wlr_xdg_output_v1.h>
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/types/wlr_xdg_shell.h>
 #include <wlr/util/log.h>
@@ -1793,6 +1794,9 @@ static void handle_output_destroy(struct wl_listener* listener, void* data) {
   wl_list_remove(&output->request_state.link);
   wl_list_remove(&output->destroy.link);
   wl_list_remove(&output->link);
+  if (output->view != NULL) {
+    output->view->output = NULL;
+  }
   free(output);
   if (!server->shutting_down) {
     choose_outputs(server);
@@ -2339,6 +2343,15 @@ static void handle_new_toplevel(struct wl_listener* listener, void* data) {
   struct greeter_server* server = wl_container_of(listener, server, new_toplevel);
   struct wlr_xdg_toplevel* toplevel = data;
 
+  // Only the greeter we launched may own an output; any other local client could fake the login UI.
+  pid_t client_pid = 0;
+  wl_client_get_credentials(toplevel->base->client->client, &client_pid, NULL, NULL);
+  if (client_pid != server->child_pid) {
+    wlr_log(WLR_INFO, "closing toplevel from foreign client pid %d", (int)client_pid);
+    wlr_xdg_toplevel_send_close(toplevel);
+    return;
+  }
+
   struct greeter_output* output = output_for_next_view(server);
   if (output == NULL) {
     wlr_log(WLR_INFO, "closing unassigned toplevel (no free output)");
@@ -2670,6 +2683,7 @@ int main(int argc, char** argv) {
   wlr_viewporter_create(server.display);
   server.fractional_scale = wlr_fractional_scale_manager_v1_create(server.display, 1);
   server.output_layout = wlr_output_layout_create(server.display);
+  wlr_xdg_output_manager_v1_create(server.display, server.output_layout);
   server.scene = wlr_scene_create();
   server.scene_output_layout = wlr_scene_attach_output_layout(server.scene, server.output_layout);
   server.xdg_shell = wlr_xdg_shell_create(server.display, 6);

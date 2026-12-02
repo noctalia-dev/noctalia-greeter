@@ -1,10 +1,8 @@
 #include "greeter/greeter_surface.h"
 
-#include "accounts/accounts_icon.h"
-#include "core/key_modifiers.h"
-#include "core/key_symbols.h"
+#include "core/input/key_modifiers.h"
+#include "core/input/key_symbols.h"
 #include "core/log.h"
-#include "core/resource_paths.h"
 #include "greeter/appearance_config.h"
 #include "greeter/appearance_sync.h"
 #include "greeter/greeter_config_store.h"
@@ -12,6 +10,13 @@
 #include "greeter/greeter_sessions.h"
 #include "greeter/greeter_window.h"
 #include "greeter/power_actions.h"
+#include "greeter/render/image_loader.h"
+#include "greeter/render/wallpaper_node.h"
+#include "greeter/resources.h"
+#include "greeter/ui/greeter_components.h"
+#include "greeter/ui/greeter_metrics.h"
+#include "greeter/ui/search_field.h"
+#include "greeter/widgets/widget_layer.h"
 #include "render/core/renderer.h"
 #include "render/core/texture_manager.h"
 #include "render/render_context.h"
@@ -20,68 +25,39 @@
 #include "render/scene/input_dispatcher.h"
 #include "render/scene/node.h"
 #include "render/scene/rect_node.h"
-#include "render/scene/wallpaper_node.h"
 #include "theme/builtin_palettes.h"
-#include "time/time_format.h"
 #include "ui/controls/box.h"
 #include "ui/controls/button.h"
+#include "ui/controls/context_menu.h"
 #include "ui/controls/glyph.h"
 #include "ui/controls/input.h"
 #include "ui/controls/label.h"
 #include "ui/controls/scrollbar.h"
-#include "ui/controls/search_field.h"
 #include "ui/palette.h"
+#include "ui/popup_chrome.h"
 #include "ui/style.h"
 
 #include <algorithm>
 #include <cctype>
-#include <cerrno>
 #include <chrono>
 #include <cmath>
-#include <cstdlib>
-#include <cstring>
 #include <filesystem>
 #include <linux/input-event-codes.h>
-#include <nlohmann/json.hpp>
-#include <pwd.h>
 #include <sstream>
-#include <sys/types.h>
-#include <unordered_set>
+#include <utility>
 #include <wayland-client.h>
 
 namespace {
   constexpr Logger kLog("greeter-surface");
-  constexpr const char* kAuthCancelStatus = "Waiting for the previous login attempt to finish...";
-  constexpr float kHeaderUserIconBase = 64.0f;
   constexpr float kHeaderAvatarBorderScale = 2.0f;
   // Blur taps at quarter resolution; matches the shader's 40-tap cap.
   constexpr float kWallpaperMaxBlurRadius = 40.0f;
 
-  Button::ButtonStateColors
-  makePaletteState(ColorRole bg, std::optional<ColorRole> border, ColorRole label, float alpha = 1.0f) {
-    return Button::ButtonStateColors{
-        colorSpecFromRole(bg, alpha),
-        border.has_value() ? colorSpecFromRole(*border, alpha) : clearColorSpec(),
-        colorSpecFromRole(label, alpha),
-    };
-  }
-
-  Button::ButtonPalette powerButtonPalette(ColorRole hover, ColorRole onHover) {
-    return Button::ButtonPalette{
-        .borderWidth = Style::borderWidth(),
-        .normal = makePaletteState(ColorRole::Surface, ColorRole::Outline, ColorRole::OnSurface, 0.78f),
-        .hover = makePaletteState(hover, std::nullopt, onHover),
-        .pressed = makePaletteState(hover, hover, onHover),
-        .disabled = makePaletteState(ColorRole::Surface, ColorRole::Outline, ColorRole::OnSurface, 0.40f),
-        .selected = std::nullopt,
-    };
-  }
-
   constexpr std::size_t kUserDropdownMaxVisibleRows = 8;
   constexpr std::size_t kSelectorMenuMaxVisibleRows = 8;
-  const float kUserMenuPadding = Style::spaceSm();
-  const float kUserMenuRowGap = Style::spaceXs();
-  const float kUserMenuRowIconGap = Style::spaceSm();
+  const float kUserMenuPadding = Style::spaceSm;
+  const float kUserMenuRowGap = Style::spaceXs;
+  const float kUserMenuRowIconGap = Style::spaceSm;
 
   [[nodiscard]] bool isTextEditKey(std::uint32_t sym, std::uint32_t utf32, std::uint32_t modifiers) {
     if (utf32 >= 0x20U && utf32 != 0x7FU) {
@@ -117,29 +93,6 @@ namespace {
             || sym == 'U'
             || sym == XKB_KEY_u
             || sym == XKB_KEY_U);
-  }
-
-  void appendDummyUsers(std::vector<std::string>& users, std::vector<uid_t>& uids) {
-    const char* dummyEnv = std::getenv("NOCTALIA_GREETER_DUMMY_USERS");
-    if (dummyEnv == nullptr) {
-      return;
-    }
-
-    std::size_t count = 15;
-    if (dummyEnv[0] != '\0') {
-      char* end = nullptr;
-      const unsigned long parsed = std::strtoul(dummyEnv, &end, 10);
-      if (end != dummyEnv && parsed > 0) {
-        count = static_cast<std::size_t>(parsed);
-      }
-    }
-
-    for (std::size_t i = 0; i < count; ++i) {
-      char name[32];
-      std::snprintf(name, sizeof(name), "dummy-user-%02zu", i + 1);
-      users.push_back(name);
-      uids.push_back(static_cast<uid_t>(60'000U + i));
-    }
   }
 
   [[nodiscard]] bool matchesUserFilter(std::string_view user, std::string_view query) {
@@ -184,9 +137,13 @@ namespace {
 
 } // namespace
 
-GreeterSurface::GreeterSurface() = default;
+GreeterSurface::GreeterSurface(GreeterModel& model, GreeterAuthController& auth, GreeterViewId viewId)
+    : m_model(model), m_auth(auth), m_viewId(viewId) {}
 
 GreeterSurface::~GreeterSurface() {
+  m_widgetInputLifetime.reset();
+  if (m_widgetLayer)
+    m_widgetLayer->setActive(false);
   if (m_renderContext != nullptr) {
     if (m_brandLogoTexture.id != 0) {
       m_renderContext->textureManager().unload(m_brandLogoTexture);
@@ -194,24 +151,13 @@ GreeterSurface::~GreeterSurface() {
     if (m_wallpaperTexture.id != 0) {
       m_renderContext->textureManager().unload(m_wallpaperTexture);
     }
+    if (m_headerAvatarTexture.id != 0)
+      m_renderContext->textureManager().unload(m_headerAvatarTexture);
   }
 }
 
 void GreeterSurface::initialize(RenderContext* context) {
   m_renderContext = context;
-
-  auto letterbox = std::make_unique<RectNode>();
-  m_letterbox = letterbox.get();
-  m_letterbox->setZIndex(-1);
-  m_letterbox->setHitTestVisible(false);
-  m_letterbox->setVisible(false);
-  m_letterbox->setStyle(
-      RoundedRectStyle{
-          .fill = rgba(0.0f, 0.0f, 0.0f, 1.0f),
-          .fillMode = FillMode::Solid,
-      }
-  );
-  m_root.addChild(std::move(letterbox));
 
   auto wallpaper = std::make_unique<WallpaperNode>();
   m_wallpaper = wallpaper.get();
@@ -224,6 +170,8 @@ void GreeterSurface::initialize(RenderContext* context) {
       RoundedRectStyle{
           .fill = colorForRole(ColorRole::Surface),
           .fillMode = FillMode::Solid,
+          .radius = {},
+          .shadowExclusionRadius = {}
       }
   );
   m_backdrop = backdrop.get();
@@ -233,50 +181,20 @@ void GreeterSurface::initialize(RenderContext* context) {
   auto bottomLogo = std::make_unique<ImageNode>();
   bottomLogo->setFitMode(ImageFitMode::Contain);
   bottomLogo->setHitTestVisible(false);
-  bottomLogo->setZIndex(2);
-  m_bottomBrandLogo = bottomLogo.get();
+  bottomLogo->setZIndex(4);
+  m_brandLogo = bottomLogo.get();
   m_root.addChild(std::move(bottomLogo));
 
-  auto clockTime = std::make_unique<Label>();
-  clockTime->setFontSize(Style::scaled(m_clockTimeFontSize));
-  clockTime->setTextAlign(TextAlign::Center);
-  clockTime->setColor(colorForRole(ColorRole::OnSurface));
-  clockTime->setVisible(false);
-  m_clockTimeLabel = clockTime.get();
-  m_clockTimeLabel->setZIndex(5);
-  m_root.addChild(std::move(clockTime));
-
-  auto clockDate = std::make_unique<Label>();
-  clockDate->setFontSize(Style::scaled(m_clockDateFontSize));
-  clockDate->setTextAlign(TextAlign::Center);
-  clockDate->setColor(colorForRole(ColorRole::OnSurfaceVariant));
-  clockDate->setVisible(false);
-  m_clockDateLabel = clockDate.get();
-  m_clockDateLabel->setZIndex(5);
-  m_root.addChild(std::move(clockDate));
-
   auto formSubtitle = std::make_unique<Label>();
-  formSubtitle->setFontSize(Style::fontSizeTitle());
-  formSubtitle->setBold(true);
+  formSubtitle->setFontSize(Style::fontSizeTitle);
+  formSubtitle->setFontWeight(FontWeight::Bold);
   formSubtitle->setColor(colorForRole(ColorRole::OnSurfaceVariant));
-  m_formSubtitleLabel = formSubtitle.get();
-  m_formSubtitleLabel->setZIndex(6);
+  m_identityLabel = formSubtitle.get();
+  m_identityLabel->setZIndex(6);
   m_root.addChild(std::move(formSubtitle));
-
-  auto brandPane = std::make_unique<RectNode>();
-  brandPane->setStyle(
-      RoundedRectStyle{
-          .fill = colorForRole(ColorRole::Surface, 0.95f),
-          .fillMode = FillMode::Solid,
-      }
-  );
-  m_brandPane = brandPane.get();
-  m_brandPane->setZIndex(5);
-  m_root.addChild(std::move(brandPane));
 
   auto headerGlyph = std::make_unique<Glyph>();
   headerGlyph->setGlyph("user");
-  headerGlyph->setGlyphSize(Style::scaled(kHeaderUserIconBase));
   headerGlyph->setColor(colorForRole(ColorRole::OnSurface));
   headerGlyph->setHitTestVisible(false);
   m_headerUserGlyph = headerGlyph.get();
@@ -291,29 +209,13 @@ void GreeterSurface::initialize(RenderContext* context) {
   m_headerUserAvatar->setZIndex(7);
   m_root.addChild(std::move(headerAvatar));
 
-  auto brandTitle = std::make_unique<Label>();
-  brandTitle->setText("");
-  brandTitle->setFontSize(30.0f);
-  brandTitle->setBold(true);
-  brandTitle->setColor(colorForRole(ColorRole::OnSurface));
-  m_brandTitleLabel = brandTitle.get();
-  m_brandTitleLabel->setZIndex(7);
-  m_root.addChild(std::move(brandTitle));
-
-  auto brandSubtitle = std::make_unique<Label>();
-  brandSubtitle->setText("");
-  brandSubtitle->setFontSize(12.0f);
-  brandSubtitle->setColor(colorForRole(ColorRole::OnSurfaceVariant));
-  m_brandSubtitleLabel = brandSubtitle.get();
-  m_brandSubtitleLabel->setZIndex(7);
-  m_root.addChild(std::move(brandSubtitle));
-
   auto divider = std::make_unique<RectNode>();
   divider->setStyle(
       RoundedRectStyle{
-          .fill = colorForRole(ColorRole::Outline, 0.90f),
+          .fill = colorForRole(ColorRole::OutlineVariant, 0.90f),
           .fillMode = FillMode::Solid,
           .radius = 1.0f,
+          .shadowExclusionRadius = {}
       }
   );
   m_panelDivider = divider.get();
@@ -327,8 +229,7 @@ void GreeterSurface::initialize(RenderContext* context) {
   auto pwField = std::make_unique<Input>();
   pwField->setPlaceholder("Type password");
   pwField->setPasswordMode(true);
-  pwField->setControlHeight(Style::controlHeight());
-  pwField->setOnChange([this](const std::string& value) { m_password = value; });
+  pwField->setControlHeight(GreeterMetrics::accountRowHeight);
   pwField->setOnSubmit([this](const std::string&) { tryAuthenticate(); });
   m_passwordField = pwField.get();
   m_passwordField->setZIndex(6);
@@ -339,17 +240,8 @@ void GreeterSurface::initialize(RenderContext* context) {
   m_userSelectBox->setZIndex(6);
   m_root.addChild(std::move(userBox));
 
-  auto userIcon = std::make_unique<Glyph>();
-  userIcon->setGlyph("user");
-  userIcon->setGlyphSize(Style::fontSizeBody());
-  userIcon->setColor(colorForRole(ColorRole::OnSurfaceVariant));
-  userIcon->setHitTestVisible(false);
-  m_userSelectIcon = userIcon.get();
-  m_userSelectIcon->setZIndex(6);
-  m_root.addChild(std::move(userIcon));
-
   auto userLabel = std::make_unique<Label>();
-  userLabel->setFontSize(Style::fontSizeBody());
+  userLabel->setFontSize(Style::fontSizeBody);
   m_userSelectLabel = userLabel.get();
   m_userSelectLabel->setZIndex(6);
   m_root.addChild(std::move(userLabel));
@@ -371,7 +263,11 @@ void GreeterSurface::initialize(RenderContext* context) {
   });
   m_userSelectArea = userArea.get();
   m_userSelectArea->setZIndex(7);
-  m_userSelectArea->setOnFocusChange([this](bool) {
+  m_userSelectArea->setOnFocusGain([this]() {
+    syncPanelUserChrome();
+    requestRedraw();
+  });
+  m_userSelectArea->setOnFocusLoss([this]() {
     syncPanelUserChrome();
     requestRedraw();
   });
@@ -379,7 +275,7 @@ void GreeterSurface::initialize(RenderContext* context) {
 
   auto userSearch = std::make_unique<SearchField>();
   userSearch->setPlaceholder("Search users…");
-  userSearch->setFontSize(Style::fontSizeBody());
+  userSearch->setFontSize(Style::fontSizeBody);
   userSearch->setVisible(false);
   userSearch->setOnChange([this](const std::string& value) {
     if (value == m_userMenuSearchQuery) {
@@ -401,17 +297,8 @@ void GreeterSurface::initialize(RenderContext* context) {
   m_sessionSelectBox->setZIndex(6);
   m_root.addChild(std::move(sessionBox));
 
-  auto sessionIcon = std::make_unique<Glyph>();
-  sessionIcon->setGlyph("device-desktop");
-  sessionIcon->setGlyphSize(Style::fontSizeBody());
-  sessionIcon->setColor(colorForRole(ColorRole::OnSurfaceVariant));
-  sessionIcon->setHitTestVisible(false);
-  m_sessionSelectIcon = sessionIcon.get();
-  m_sessionSelectIcon->setZIndex(6);
-  m_root.addChild(std::move(sessionIcon));
-
   auto sessionLabel = std::make_unique<Label>();
-  sessionLabel->setFontSize(Style::fontSizeBody());
+  sessionLabel->setFontSize(Style::fontSizeBody);
   m_sessionSelectLabel = sessionLabel.get();
   m_sessionSelectLabel->setZIndex(6);
   m_root.addChild(std::move(sessionLabel));
@@ -441,58 +328,29 @@ void GreeterSurface::initialize(RenderContext* context) {
   });
   m_sessionSelectArea = sessionArea.get();
   m_sessionSelectArea->setZIndex(7);
-  m_sessionSelectArea->setOnFocusChange([this](bool) {
+  m_sessionSelectArea->setOnFocusGain([this]() {
+    syncPanelSessionChrome();
+    requestRedraw();
+  });
+  m_sessionSelectArea->setOnFocusLoss([this]() {
     syncPanelSessionChrome();
     requestRedraw();
   });
   m_root.addChild(std::move(sessionArea));
 
-  auto schemeBox = std::make_unique<Box>();
-  m_schemeSelectBox = schemeBox.get();
-  m_schemeSelectBox->setZIndex(6);
-  m_root.addChild(std::move(schemeBox));
-
-  auto schemeIcon = std::make_unique<Glyph>();
-  schemeIcon->setGlyph("palette");
-  schemeIcon->setGlyphSize(Style::fontSizeBody());
-  schemeIcon->setColor(colorForRole(ColorRole::OnSurfaceVariant));
-  schemeIcon->setHitTestVisible(false);
-  m_schemeSelectIcon = schemeIcon.get();
-  m_schemeSelectIcon->setZIndex(6);
-  m_root.addChild(std::move(schemeIcon));
-
-  auto schemeLabel = std::make_unique<Label>();
-  schemeLabel->setFontSize(Style::fontSizeBody());
-  m_schemeSelectLabel = schemeLabel.get();
-  m_schemeSelectLabel->setZIndex(6);
-  m_root.addChild(std::move(schemeLabel));
-
-  auto schemeGlyph = std::make_unique<Glyph>();
-  schemeGlyph->setGlyph("chevron-down");
-  schemeGlyph->setGlyphSize(14.0f);
-  m_schemeSelectGlyph = schemeGlyph.get();
-  m_schemeSelectGlyph->setZIndex(6);
-  m_root.addChild(std::move(schemeGlyph));
-
-  auto schemeArea = std::make_unique<InputArea>();
-  schemeArea->setFocusable(true);
-  schemeArea->setOnClick([this](const InputArea::PointerData& data) {
-    if (data.button != BTN_LEFT) {
-      return;
-    }
-    toggleSchemeMenu();
-  });
-  m_schemeSelectArea = schemeArea.get();
-  m_schemeSelectArea->setZIndex(7);
-  m_schemeSelectArea->setOnFocusChange([this](bool) {
-    applySelectorBoxStyle(m_schemeSelectBox, m_schemeSelectArea);
-    requestRedraw();
-  });
-  m_root.addChild(std::move(schemeArea));
+  auto schemeButton = std::make_unique<Button>();
+  m_schemeSelectButton = schemeButton.get();
+  schemeButton->setText("Appearance");
+  schemeButton->setGlyph("palette");
+  schemeButton->setVariant(ButtonVariant::Ghost);
+  schemeButton->setFontSize(14);
+  schemeButton->setGlyphSize(17);
+  schemeButton->setOnClick([this] { toggleSchemeMenu(); });
+  schemeButton->setZIndex(8);
+  m_schemeSelectArea = schemeButton->inputArea();
+  m_root.addChild(std::move(schemeButton));
 
   auto loginBtn = std::make_unique<Button>();
-  loginBtn->setGlyph("arrow-right");
-  loginBtn->setGlyphSize(16.0f);
   loginBtn->setVariant(ButtonVariant::Primary);
   loginBtn->setContentAlign(ButtonContentAlign::Center);
   loginBtn->setOnClick([this]() { tryAuthenticate(); });
@@ -501,32 +359,8 @@ void GreeterSurface::initialize(RenderContext* context) {
   m_loginButton->setAnimationManager(nullptr);
   m_root.addChild(std::move(loginBtn));
 
-  auto backBtn = std::make_unique<Button>();
-  backBtn->setGlyph("arrow-left");
-  backBtn->setGlyphSize(16.0f);
-  backBtn->setCustomPalette(
-      Button::ButtonPalette{
-          .borderWidth = Style::borderWidth(),
-          .normal = makePaletteState(ColorRole::SurfaceVariant, ColorRole::Outline, ColorRole::OnSurface),
-          .hover = makePaletteState(ColorRole::Secondary, std::nullopt, ColorRole::OnSecondary),
-          .pressed = makePaletteState(ColorRole::Primary, ColorRole::Primary, ColorRole::OnPrimary),
-          .disabled = makePaletteState(ColorRole::SurfaceVariant, ColorRole::Outline, ColorRole::OnSurface, 0.55f),
-          .selected = std::nullopt,
-      }
-  );
-  backBtn->setContentAlign(ButtonContentAlign::Center);
-  backBtn->setOnPress([this](float /*localX*/, float /*localY*/, bool pressed) {
-    if (pressed) {
-      runBackAction();
-    }
-  });
-  m_backButton = backBtn.get();
-  m_backButton->setZIndex(6);
-  m_backButton->setAnimationManager(nullptr);
-  m_root.addChild(std::move(backBtn));
-
   auto status = std::make_unique<Label>();
-  status->setFontSize(Style::fontSizeCaption());
+  status->setFontSize(GreeterMetrics::captionFontSize);
   status->setColor(colorForRole(ColorRole::OnSurfaceVariant));
   m_statusLabel = status.get();
   m_statusLabel->setZIndex(6);
@@ -541,8 +375,8 @@ void GreeterSurface::initialize(RenderContext* context) {
 
   auto configErrorHeading = std::make_unique<Label>();
   configErrorHeading->setText("Configuration errors");
-  configErrorHeading->setFontSize(Style::fontSizeCaption());
-  configErrorHeading->setBold(true);
+  configErrorHeading->setFontSize(GreeterMetrics::captionFontSize);
+  configErrorHeading->setFontWeight(FontWeight::Bold);
   configErrorHeading->setColor(colorForRole(ColorRole::Error));
   configErrorHeading->setVisible(false);
   m_configErrorHeading = configErrorHeading.get();
@@ -550,7 +384,7 @@ void GreeterSurface::initialize(RenderContext* context) {
   m_root.addChild(std::move(configErrorHeading));
 
   auto configError = std::make_unique<Label>();
-  configError->setFontSize(Style::fontSizeCaption());
+  configError->setFontSize(GreeterMetrics::captionFontSize);
   configError->setColor(colorForRole(ColorRole::OnSurface));
   configError->setMaxLines(4);
   configError->setVisible(false);
@@ -558,15 +392,15 @@ void GreeterSurface::initialize(RenderContext* context) {
   m_configErrorLabel->setZIndex(10);
   m_root.addChild(std::move(configError));
 
-  m_canRebootToFirmware = power::canRebootToFirmwareSetup();
+  const bool canRebootToFirmware = power::canRebootToFirmwareSetup();
 
-  const auto makePowerButton =
-      [this](std::string_view icon, ColorRole hover, ColorRole onHover, std::function<void()> action) -> Button* {
+  const auto makePowerButton = [this](std::string_view icon, std::function<void()> action) -> Button* {
     auto btn = std::make_unique<Button>();
     btn->setGlyph(icon);
     btn->setGlyphSize(18.0f);
-    btn->setContentAlign(ButtonContentAlign::Center);
-    btn->setCustomPalette(powerButtonPalette(hover, onHover));
+    btn->setContentAlign(ButtonContentAlign::Start);
+    btn->setVariant(ButtonVariant::Ghost);
+    btn->setFontSize(14);
     btn->setOnClick(std::move(action));
     btn->setZIndex(8);
     Button* ptr = btn.get();
@@ -574,13 +408,12 @@ void GreeterSurface::initialize(RenderContext* context) {
     return ptr;
   };
 
-  m_shutdownButton = makePowerButton("power", ColorRole::Error, ColorRole::OnError, []() { power::powerOff(); });
+  m_shutdownButton = makePowerButton("power", [this]() { requestPowerAction(3); });
   m_shutdownButton->setTooltip("Shut down");
-  m_rebootButton = makePowerButton("reload", ColorRole::Secondary, ColorRole::OnSecondary, []() { power::reboot(); });
+  m_rebootButton = makePowerButton("reload", [this]() { requestPowerAction(2); });
   m_rebootButton->setTooltip("Restart");
-  if (m_canRebootToFirmware) {
-    m_firmwareButton =
-        makePowerButton("cpu", ColorRole::Secondary, ColorRole::OnSecondary, []() { power::rebootToFirmwareSetup(); });
+  if (canRebootToFirmware) {
+    m_firmwareButton = makePowerButton("cpu", [this]() { requestPowerAction(4); });
     m_firmwareButton->setTooltip("Restart to UEFI firmware setup");
   }
 
@@ -603,7 +436,7 @@ void GreeterSurface::initialize(RenderContext* context) {
 
   m_root.setAnimationManager(&m_animations);
   // Keep state changes immediate to avoid hover flicker.
-  for (Button* btn : {m_shutdownButton, m_rebootButton, m_firmwareButton}) {
+  for (Button* btn : {m_shutdownButton, m_rebootButton, m_firmwareButton, m_schemeSelectButton}) {
     if (btn != nullptr) {
       btn->setAnimationManager(nullptr);
     }
@@ -614,21 +447,70 @@ void GreeterSurface::initialize(RenderContext* context) {
     (void)shape;
   });
 
-  loadUsers();
-  loadSessions();
-  buildSchemeNames();
-  loadPreferences();
-  (void)updateClock();
-  if (m_selectedScheme >= m_schemeNames.size()) {
-    if (const auto fallback = findSchemeIndex("Noctalia")) {
-      m_selectedScheme = *fallback;
-    } else {
-      m_selectedScheme = 0;
-    }
+  m_loginComponent = std::make_unique<GreeterLoginPanel>(
+      m_root, LoginPanelNodes{m_loginPanel, m_passwordField, m_loginButton, m_statusLabel, m_identityLabel}
+  );
+  m_chromeComponent = std::make_unique<GreeterChrome>(m_root);
+  auto secondary = std::make_unique<Label>();
+  m_userSecondaryLabel = secondary.get();
+  secondary->setZIndex(6);
+  m_root.addChild(std::move(secondary));
+  const auto addButton = [this](std::string_view label, std::string_view glyph, std::function<void()> callback) {
+    auto button = std::make_unique<Button>();
+    auto* ptr = button.get();
+    button->setText(label);
+    if (!glyph.empty())
+      button->setGlyph(glyph);
+    button->setVariant(ButtonVariant::Ghost);
+    button->setFontSize(14);
+    button->setGlyphSize(17);
+    button->setOnClick(std::move(callback));
+    button->setZIndex(102);
+    m_root.addChild(std::move(button));
+    return ptr;
+  };
+  auto caption = std::make_unique<Label>();
+  m_sessionCaptionLabel = caption.get();
+  caption->setZIndex(6);
+  m_root.addChild(std::move(caption));
+  m_powerMenuButton = addButton("Power", "power", [this] { togglePowerMenu(); });
+  m_powerMenuButton->setZIndex(8);
+  m_powerMenuButton->setAnimationManager(nullptr);
+  m_suspendButton = addButton(
+      power::syncedActionLabel("suspend").value_or("Suspend"), power::syncedActionGlyph("suspend").value_or("moon"),
+      [this] { requestPowerAction(1); }
+  );
+  auto powerPanel = std::make_unique<Box>();
+  m_powerPanel = powerPanel.get();
+  powerPanel->setZIndex(100);
+  powerPanel->setHitTestVisible(false);
+  m_powerShadow = popup_chrome::addShadow(*powerPanel, {}, ShadowStyle{.alpha = 0.35F}, Style::scaledRadiusLg());
+  m_powerShadow->setHitTestVisible(false);
+  m_root.addChild(std::move(powerPanel));
+  auto powerTitle = std::make_unique<Label>();
+  m_powerTitle = powerTitle.get();
+  powerTitle->setZIndex(102);
+  m_root.addChild(std::move(powerTitle));
+  m_shutdownButton->setText(power::syncedActionLabel("shutdown").value_or("Shut down"));
+  m_shutdownButton->setOnClick([this] { requestPowerAction(3); });
+  m_rebootButton->setText(power::syncedActionLabel("reboot").value_or("Restart"));
+  m_rebootButton->setOnClick([this] { requestPowerAction(2); });
+  if (m_firmwareButton) {
+    m_firmwareButton->setText("Restart to firmware");
+    m_firmwareButton->setOnClick([this] { requestPowerAction(4); });
   }
-  applyScheme(m_selectedScheme);
+  m_loginButton->setOnClick([this] {
+    if (m_model.state().passwordVisible)
+      tryAuthenticate();
+    else
+      openUserMenu();
+  });
+  m_syncedAppearance = m_model.syncedAppearance();
+  m_wallpaperAppearance = loadGreeterWallpaperAppearance();
+  loadPreferences();
+  applyScheme(m_model.state().selectedScheme);
   refreshSelectionLabels();
-  applyInitialUserSelection();
+  syncModel(false);
 
   if (const auto& diagnostics = greeter::config::configDiagnostics(); !diagnostics.empty()) {
     const auto& diagnostic = diagnostics.front();
@@ -644,21 +526,22 @@ void GreeterSurface::initialize(RenderContext* context) {
     if (diagnostics.size() > 1) {
       message << " (+" << diagnostics.size() - 1 << " more)";
     }
-    m_configErrorLabel->setText(message.str());
+    m_configDiagnosticText = message.str();
+    m_configErrorLabel->setText(m_configDiagnosticText);
     m_configErrorLabel->setVisible(true);
     m_configErrorHeading->setVisible(true);
     m_configErrorBanner->setVisible(true);
   }
 
-  if (!m_hideLogo) {
+  if (m_layoutConfig.components[2].visible.value_or(true)) {
     const auto logoPath = paths::assetPath("noctalia.svg");
-    m_brandLogoTexture = m_renderContext->textureManager().loadFromFile(logoPath.string(), 1024, true);
-    if (m_bottomBrandLogo != nullptr && m_brandLogoTexture.id != 0) {
-      m_bottomBrandLogo->setTextureId(m_brandLogoTexture.id);
-      m_bottomBrandLogo->setTextureSize(m_brandLogoTexture.width, m_brandLogoTexture.height);
+    m_brandLogoTexture = loadGreeterTexture(m_renderContext->textureManager(), logoPath.string(), 1024, true);
+    if (m_brandLogo != nullptr && m_brandLogoTexture.id != 0) {
+      m_brandLogo->setTextureId(m_brandLogoTexture.id);
+      m_brandLogo->setTextureSize(m_brandLogoTexture.width, m_brandLogoTexture.height);
       // Keep the multicolor brand artwork intact. Palette tinting, especially
       // with a light theme's dark on-surface color, crushes its colors.
-      m_bottomBrandLogo->setTint(rgba(1.0f, 1.0f, 1.0f, 1.0f));
+      m_brandLogo->setTint(rgba(1.0f, 1.0f, 1.0f, 1.0f));
     } else {
       kLog.warn("failed loading logo texture from {}", logoPath.string());
     }
@@ -667,58 +550,16 @@ void GreeterSurface::initialize(RenderContext* context) {
   requestLayout();
 }
 
-void GreeterSurface::applyInitialUserSelection() {
-  const auto initialUser = greeter::resolveInitialUserName(greeter::loadGreeterPreferences());
-  if (initialUser.has_value()) {
-    for (std::size_t i = 0; i < m_users.size(); ++i) {
-      if (m_users[i] == *initialUser) {
-        m_selectedUser = i;
-        setUsername(m_users[i]);
-        m_passwordVisible = true;
-        m_password.clear();
-        if (m_passwordField != nullptr) {
-          m_passwordField->setValue("");
-        }
-        return;
-      }
-    }
-
-    // Domain / FreeIPA users may be absent from the picker until cached; still
-    // honor --user / [user].default so PAM can resolve them by name.
-    m_users.push_back(*initialUser);
-    m_userUids.push_back(0);
-    m_userIconPaths.push_back("");
-    m_selectedUser = m_users.size() - 1;
-    setUsername(*initialUser);
-    m_passwordVisible = true;
-    m_password.clear();
-    if (m_passwordField != nullptr) {
-      m_passwordField->setValue("");
-    }
-    kLog.info("default_user '{}' not in user list; opening password step anyway", *initialUser);
-    return;
-  }
-
-  if (m_users.size() == 1) {
-    m_selectedUser = 0;
-    setUsername(m_users.front());
-    m_passwordVisible = true;
-    m_password.clear();
-    if (m_passwordField != nullptr) {
-      m_passwordField->setValue("");
-    }
-    return;
-  }
-
-  m_passwordVisible = false;
-}
-
-bool GreeterSurface::showsUserDropdown() const noexcept { return m_users.size() > 1; }
+bool GreeterSurface::showsUserDropdown() const noexcept { return m_model.users().size() > 1; }
 
 void GreeterSurface::setKeyboardOwner(const bool owner) noexcept {
+  if (m_isKeyboardOwner == owner)
+    return;
   m_isKeyboardOwner = owner;
   if (owner) {
     reconcileKeyboardFocus();
+  } else {
+    m_inputDispatcher.setFocus(nullptr);
   }
 }
 
@@ -735,13 +576,17 @@ bool GreeterSurface::ownsInputArea(const InputArea* area) const {
 }
 
 void GreeterSurface::reconcileKeyboardFocus() {
-  InputArea* focused = InputArea::getFocused();
-  if (focused != nullptr && ownsInputArea(focused)) {
+  InputArea* focused = m_inputDispatcher.focusedArea();
+  if (focused != nullptr
+      && ownsInputArea(focused)
+      && (menuOpen() || m_powerMenuOpen || std::ranges::any_of(m_focusRing, [focused](const auto& item) {
+            return item.area == focused;
+          }))) {
     syncFocusIndexFromFocused();
     return;
   }
 
-  if (m_passwordVisible && m_passwordField != nullptr && m_passwordField->inputArea() != nullptr) {
+  if (m_model.state().passwordVisible && m_passwordField != nullptr && m_passwordField->inputArea() != nullptr) {
     m_inputDispatcher.setFocus(m_passwordField->inputArea());
     syncFocusIndexFromFocused();
     return;
@@ -752,93 +597,44 @@ void GreeterSurface::reconcileKeyboardFocus() {
   }
 }
 
-void GreeterSurface::setWindow(GreeterWindow* window) { m_window = window; }
-
-void GreeterSurface::setGreetdClient(GreetdClient* client) { m_greetdClient = client; }
-
-void GreeterSurface::setUsername(const std::string& username) { m_username = username; }
-
-void GreeterSurface::setOnExitRequested(std::function<void()> callback) { m_onExitRequested = std::move(callback); }
-
-void GreeterSurface::setOnStateChanged(std::function<void(GreeterSurface*)> callback) {
-  m_onStateChanged = std::move(callback);
+void GreeterSurface::setWindow(GreeterWindow* window) {
+  m_window = window;
+  if (!window)
+    setWidgetsActive(false);
+  m_renderer = window ? &window->renderTarget().renderer() : nullptr;
 }
 
-void GreeterSurface::setOnUserSelectionRequested(std::function<bool()> callback) {
-  m_onUserSelectionRequested = std::move(callback);
-}
-
-void GreeterSurface::setOnAuthBeginRequested(std::function<bool(GreeterSurface*)> callback) {
-  m_onAuthBeginRequested = std::move(callback);
-}
-
-void GreeterSurface::setOnAuthEnded(std::function<void(GreeterSurface*)> callback) {
-  m_onAuthEnded = std::move(callback);
-}
-
-void GreeterSurface::setOnGreetdTransportError(std::function<void(const GreetdError&)> callback) {
-  m_onGreetdTransportError = std::move(callback);
-}
-
-void GreeterSurface::notifyStateChanged() {
-  if (m_onStateChanged) {
-    m_onStateChanged(this);
-  }
-}
-
-void GreeterSurface::mirrorStateFrom(const GreeterSurface& other) {
-  if (&other == this) {
+void GreeterSurface::syncModel(bool closeSelectionMenus) {
+  if (m_renderContext == nullptr) {
     return;
   }
-
-  const bool schemeChanged = m_selectedScheme != other.m_selectedScheme;
-  if (m_username != other.m_username || m_passwordVisible != other.m_passwordVisible) {
-    clearPasswordInput();
+  const auto& state = m_model.state();
+  if (m_credentialGeneration != state.credentialGeneration) {
+    m_passwordField->setValue("");
+    m_credentialGeneration = state.credentialGeneration;
   }
-
-  m_selectedUser = other.m_selectedUser;
-  m_selectedSession = other.m_selectedSession;
-  m_selectedScheme = other.m_selectedScheme;
-  m_passwordVisible = other.m_passwordVisible;
-  m_username = other.m_username;
-  m_status = other.m_status;
-  m_statusIsError = other.m_statusIsError;
-
-  if (schemeChanged && m_selectedScheme < m_schemeNames.size()) {
-    applyScheme(m_selectedScheme);
+  if (m_appliedScheme != state.selectedScheme) {
+    applyScheme(state.selectedScheme);
   }
-
-  closeMenus();
+  if (closeSelectionMenus) {
+    closeMenus();
+  }
+  m_passwordField->setPasswordMode(!(state.waitingForInput && state.promptType == GreetdAuthMessageType::Visible));
+  m_passwordField->setPlaceholder(
+      !state.passwordVisible                                                            ? "Choose an account first"
+          : state.waitingForInput && state.promptType == GreetdAuthMessageType::Visible ? "Enter your response"
+                                                                                        : "Enter your password"
+  );
+  m_statusLabel->setText(state.status);
+  m_statusLabel->setColor(colorForRole(state.statusIsError ? ColorRole::Error : ColorRole::OnSurfaceVariant));
+  const bool enabled = !m_auth.inputBlocked(m_viewId);
+  m_passwordField->setEnabled(enabled && state.passwordVisible);
+  m_loginButton->setEnabled(enabled);
   refreshSelectionLabels();
   commitImmediateFrame(true);
 }
 
-void GreeterSurface::setOutputViewport(float x, float y, float width, float height) {
-  m_viewportX = x;
-  m_viewportY = y;
-  m_viewportWidth = std::max(width, 1.0f);
-  m_viewportHeight = std::max(height, 1.0f);
-  m_outputViewportActive = true;
-  requestLayout();
-}
-
-void GreeterSurface::clearOutputViewport() {
-  if (!m_outputViewportActive) {
-    return;
-  }
-  m_outputViewportActive = false;
-  requestLayout();
-}
-
-bool GreeterSurface::pointerInViewport(float x, float y) const {
-  if (!m_outputViewportActive) {
-    return true;
-  }
-  return x >= m_viewportX
-      && y >= m_viewportY
-      && x < m_viewportX + m_viewportWidth
-      && y < m_viewportY + m_viewportHeight;
-}
+void GreeterSurface::tryAuthenticate() { m_auth.submit(m_viewId, m_passwordField->value()); }
 
 void GreeterSurface::onPointerLeave() {
   m_inputDispatcher.pointerLeave();
@@ -846,30 +642,53 @@ void GreeterSurface::onPointerLeave() {
 }
 
 void GreeterSurface::onPointerEvent(float x, float y, std::uint32_t button, bool pressed) {
-  if (!pointerInViewport(x, y)) {
-    return;
+  reconcileWidgetInput();
+  if (m_powerMenuOpen) {
+    const bool hit = m_powerPanel && m_powerPanel->containsScenePoint(x, y);
+    const bool onTrigger = m_widgetMenuTrigger && m_widgetMenuTrigger->containsScenePoint(x, y);
+    if (!hit && !onTrigger) {
+      if (pressed && button == BTN_LEFT) {
+        m_inputDispatcher.pointerMotion(x, y, 0);
+        closePowerMenu(false);
+      }
+      return;
+    }
   }
   if (pressed && button == BTN_LEFT && (m_userMenuOpen || m_sessionMenuOpen || m_schemeMenuOpen)) {
     const auto inRect = [x, y](const Node* node) {
-      if (node == nullptr) {
-        return false;
-      }
-      return x >= node->x() && y >= node->y() && x <= node->x() + node->width() && y <= node->y() + node->height();
+      return node != nullptr && node->visible() && node->containsScenePoint(x, y);
     };
 
     const bool onUserAnchor = inRect(m_userSelectBox);
     const bool onSessionAnchor = inRect(m_sessionSelectBox);
-    const bool onSchemeAnchor = inRect(m_schemeSelectBox);
+    const bool onSchemeAnchor = inRect(m_schemeSelectButton);
     const bool onUserMenu = inRect(m_userMenuPanel);
     const bool onSessionMenu = inRect(m_sessionMenuPanel);
     const bool onSchemeMenu = inRect(m_schemeMenuPanel);
-    if (!onUserAnchor && !onSessionAnchor && !onSchemeAnchor && !onUserMenu && !onSessionMenu && !onSchemeMenu) {
+    const bool onWidgetAnchor = m_widgetMenuTrigger && m_widgetMenuTrigger->containsScenePoint(x, y);
+    if (!onUserAnchor
+        && !onSessionAnchor
+        && !onSchemeAnchor
+        && !onWidgetAnchor
+        && !onUserMenu
+        && !onSessionMenu
+        && !onSchemeMenu) {
+      if (m_userMenuOpen || m_widgetMenuTrigger != nullptr) {
+        closeMenusAndRestoreFocus();
+        return;
+      }
       closeMenus();
     }
   }
 
+  // Decorative/background clicks must not blur the current login control.
+  // Still deliver releases for an active capture (text selection, scrollbar, …).
+  if (!m_inputDispatcher.pointerCaptured() && m_inputDispatcher.inputAreaAt(x, y) == nullptr)
+    return;
   m_inInputDispatch = true;
-  m_inputDispatcher.pointerButton(x, y, button, pressed);
+  m_inputDispatcher.pointerButton(x, y, button, pressed, 0, 0, false);
+  if (auto activate = std::exchange(m_pendingMenuActivation, {}))
+    activate();
   m_inInputDispatch = false;
   flushDeferredFrameRequests();
   if (m_root.paintDirty() || m_root.layoutDirty()) {
@@ -881,9 +700,6 @@ void GreeterSurface::onPointerEvent(float x, float y, std::uint32_t button, bool
 }
 
 void GreeterSurface::onPointerMotion(float x, float y) {
-  if (!pointerInViewport(x, y)) {
-    return;
-  }
   m_inInputDispatch = true;
   m_inputDispatcher.pointerMotion(x, y, 0);
   m_inInputDispatch = false;
@@ -897,9 +713,11 @@ void GreeterSurface::onPointerMotion(float x, float y) {
 }
 
 void GreeterSurface::onPointerAxis(float x, float y, std::uint32_t axis, float axisLines) {
-  if (!pointerInViewport(x, y) || axisLines == 0.0f || axis != WL_POINTER_AXIS_VERTICAL_SCROLL) {
+  if (axisLines == 0.0f || axis != WL_POINTER_AXIS_VERTICAL_SCROLL) {
     return;
   }
+  x /= m_sceneScale;
+  y /= m_sceneScale;
   if (m_userMenuOpen && pointerInUserMenuScrollArea(x, y)) {
     scrollUserMenu(static_cast<int>(std::round(axisLines)));
   } else if (activeMenuScroll() != nullptr) {
@@ -923,9 +741,16 @@ void GreeterSurface::onKeyEvent(
 ) {
   if (!pressed)
     return;
+  reconcileWidgetInput();
+  rebuildFocusRing();
   reconcileKeyboardFocus();
   m_inInputDispatch = true;
-  if (!handleNavigationKey(sym, utf32, modifiers)) {
+  // A focused shared Input can still receive key events when disabled. Keep
+  // credentials out of it while another view owns auth or a reply is pending.
+  const bool blockedCredential = m_passwordField != nullptr
+      && m_inputDispatcher.focusedArea() == m_passwordField->inputArea()
+      && (m_auth.inputBlocked(m_viewId) || !m_model.state().passwordVisible);
+  if (!handleNavigationKey(sym, utf32, modifiers) && !blockedCredential) {
     m_inputDispatcher.keyEvent(sym, utf32, modifiers, pressed, preedit);
   }
   m_inInputDispatch = false;
@@ -1003,909 +828,322 @@ void GreeterSurface::prepareFrame(std::uint32_t width, std::uint32_t height, boo
     return;
   }
 
-  const auto now = std::chrono::steady_clock::now();
-  if (!m_animTickInitialized) {
-    m_lastAnimTick = now;
-    m_animTickInitialized = true;
-  } else {
-    const float deltaMs = std::chrono::duration<float, std::milli>(now - m_lastAnimTick).count();
-    m_lastAnimTick = now;
-    if (deltaMs > 0.0f) {
-      m_animations.tick(deltaMs);
-    }
-  }
-
   if (needsLayout) {
-    m_renderContext->syncContentScale(m_window->renderTarget());
+    m_renderer = &m_window->renderTarget().renderer();
     syncWallpaperTexture();
     m_inLayout = true;
+    reconcileWidgetInput();
     layoutScene(width, height);
     m_inLayout = false;
   }
 }
 
-bool GreeterSurface::updateClock() {
-  if (m_clockTimeLabel == nullptr || m_clockDateLabel == nullptr) {
-    return false;
-  }
-
-  const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
-  const std::int64_t second = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
-  if (m_lastClockSecond.has_value() && *m_lastClockSecond == second) {
-    return false;
-  }
-  m_lastClockSecond = second;
-
-  const std::string time = m_clockEnabled ? formatLocalUnixTime(second, m_clockTimeFormat) : std::string{};
-  const std::string date = m_clockEnabled ? formatLocalUnixTime(second, m_clockDateFormat) : std::string{};
-  const bool timeChanged = m_clockTimeLabel->setText(time);
-  const bool dateChanged = m_clockDateLabel->setText(date);
-  return timeChanged || dateChanged;
-}
-
-void GreeterSurface::syncScaledTypography() {
-  if (m_headerUserGlyph != nullptr) {
-    m_headerUserGlyph->setGlyphSize(Style::scaled(kHeaderUserIconBase));
-  }
-  m_formSubtitleLabel->setFontSize(Style::fontSizeTitle());
-  m_brandTitleLabel->setFontSize(Style::scaled(30.0f));
-  m_brandSubtitleLabel->setFontSize(Style::fontSizeCaption());
-  m_passwordField->setControlHeight(Style::controlHeight());
-  m_userSelectLabel->setFontSize(Style::fontSizeBody());
-  m_userSelectGlyph->setGlyphSize(Style::fontSizeBody());
-  m_sessionSelectLabel->setFontSize(Style::fontSizeBody());
-  m_sessionSelectGlyph->setGlyphSize(Style::fontSizeBody());
-  m_schemeSelectLabel->setFontSize(Style::fontSizeBody());
-  m_schemeSelectGlyph->setGlyphSize(Style::fontSizeBody());
-  m_clockTimeLabel->setFontSize(Style::scaled(m_clockTimeFontSize));
-  m_clockDateLabel->setFontSize(Style::scaled(m_clockDateFontSize));
-  m_loginButton->setGlyphSize(Style::fontSizeTitle());
-  m_backButton->setGlyphSize(Style::fontSizeTitle());
-  m_statusLabel->setFontSize(Style::fontSizeCaption());
-}
-
 void GreeterSurface::enterPasswordStep(std::size_t userIndex) {
-  if (userIndex >= m_users.size()) {
+  if (!m_auth.selectUser(m_viewId, userIndex)) {
     return;
   }
-  if (m_onUserSelectionRequested && !m_onUserSelectionRequested()) {
-    return;
-  }
-  m_selectedUser = userIndex;
-  setUsername(m_users[userIndex]);
   m_userMenuOpen = false;
   m_userMenuSearchQuery.clear();
-  m_passwordVisible = true;
-  m_passwordField->setValue("");
-  m_password.clear();
   if (m_passwordField->inputArea() != nullptr) {
     m_inputDispatcher.setFocus(m_passwordField->inputArea());
   }
   refreshSelectionLabels();
-  updateStatus(m_authCancelRequested || m_sharedAuthBlocked ? kAuthCancelStatus : "", false);
-  notifyStateChanged();
   commitImmediateFrame(true);
 }
 
+bool GreeterSurface::minimalLogin() const {
+  return m_layoutConfig.loginPresentation != greeter::LoginPresentation::Full
+      && m_model.hasConfiguredDefaults()
+      && m_model.state().passwordVisible;
+}
+void GreeterSurface::setKeyboardLayoutName(std::string name) {
+  if (name != m_keyboardLayout) {
+    m_keyboardLayout = std::move(name);
+    requestLayout();
+  }
+}
+
 void GreeterSurface::layoutScene(std::uint32_t width, std::uint32_t height) {
-  auto* renderer = m_renderContext;
-  if (!renderer)
+  if (!m_renderer || !m_loginComponent || !m_chromeComponent)
     return;
-
-  syncScaledTypography();
-
-  const float fullW = static_cast<float>(width);
-  const float fullH = static_cast<float>(height);
-  const float ox = m_outputViewportActive ? m_viewportX : 0.0f;
-  const float oy = m_outputViewportActive ? m_viewportY : 0.0f;
-  const float sw = m_outputViewportActive ? m_viewportWidth : fullW;
-  const float sh = m_outputViewportActive ? m_viewportHeight : fullH;
-
+  auto& renderer = *m_renderer;
+  m_sceneScale = std::min({1.0F, static_cast<float>(width) / 320, static_cast<float>(height) / 520});
+  const float fullW = static_cast<float>(width) / m_sceneScale, fullH = static_cast<float>(height) / m_sceneScale;
+  m_root.setScale(m_sceneScale);
+  m_root.setTranslate(-fullW * (1 - m_sceneScale) / 2, -fullH * (1 - m_sceneScale) / 2);
+  const float sw = fullW, sh = fullH;
   m_root.setSize(fullW, fullH);
-
-  if (m_letterbox != nullptr) {
-    m_letterbox->setVisible(m_outputViewportActive);
-    if (m_outputViewportActive) {
-      m_letterbox->setPosition(0.0f, 0.0f);
-      m_letterbox->setSize(fullW, fullH);
-    }
-  }
-
-  if (m_wallpaper != nullptr) {
-    m_wallpaper->setPosition(ox, oy);
-    m_wallpaper->setSize(sw, sh);
-    m_wallpaper->setFillMode(m_wallpaperFillMode);
-    m_wallpaper->setFillColor(m_wallpaperFillColor);
-    m_wallpaper->setBlurRadius(m_wallpaperBlur * kWallpaperMaxBlurRadius);
-    m_wallpaper->setTintColor(colorForRole(ColorRole::Surface, m_wallpaperTint));
-  }
-
-  m_backdrop->setPosition(ox, oy);
+  syncWidgetLayer();
+  m_wallpaper->setPosition(0, 0);
+  m_wallpaper->setSize(sw, sh);
+  m_wallpaper->setFillMode(m_wallpaperFillMode);
+  m_wallpaper->setFillColor(m_wallpaperFillColor);
+  m_wallpaper->setBlurRadius(m_wallpaperBlur * kWallpaperMaxBlurRadius);
+  m_wallpaper->setTintColor(colorForRole(ColorRole::Surface, m_wallpaperTint));
+  m_backdrop->setPosition(0, 0);
   m_backdrop->setSize(sw, sh);
-  if (m_hasWallpaper) {
-    // WallpaperNode draws the image and any letterbox fill; keep backdrop
-    // hidden so we do not paint wallpaperFillColor as a full-screen overlay on
-    // top.
-    m_backdrop->setVisible(false);
-  } else {
-    static_cast<RectNode*>(m_backdrop)
-        ->setStyle(
-            RoundedRectStyle{
-                .fill = colorForRole(ColorRole::Surface),
-                .fillMode = FillMode::Solid,
-            }
-        );
-    m_backdrop->setVisible(true);
-  }
-
-  if (m_bottomBrandLogo != nullptr) {
-    const bool hasBrandLogo = m_brandLogoTexture.id != 0 && !m_hideLogo;
-    m_bottomBrandLogo->setVisible(hasBrandLogo);
-    if (hasBrandLogo) {
-      const float logoSize = Style::scaled(64.0f);
-      m_bottomBrandLogo->setSize(logoSize, logoSize);
-      m_bottomBrandLogo->setPosition(ox + std::round((sw - logoSize) * 0.5f), oy + sh - logoSize - Style::spaceLg());
-      m_bottomBrandLogo->setTint(rgba(1.0f, 1.0f, 1.0f, 1.0f));
-    }
-  }
-
-  const float panelWidth = std::clamp(sw * 0.32f, Style::scaled(440.0f), Style::scaled(540.0f));
-  const float rowHeight = Style::controlHeightLg();
-  const float rowGap = Style::spaceSm();
-  const float panelPadding = Style::spaceLg();
-
-  const float userCount = static_cast<float>(m_users.size());
-  const float glyphScale = std::clamp(1.0f - (userCount - 2.0f) * 0.08f, 0.75f, 1.0f);
-  const float headerGlyphSize = Style::scaled(kHeaderUserIconBase) * glyphScale;
-
-  if (m_passwordVisible && !m_users.empty() && m_selectedUser < m_users.size()) {
-    m_formSubtitleLabel->setText(m_users[m_selectedUser]);
-    m_formSubtitleLabel->setVisible(true);
-  } else {
-    m_formSubtitleLabel->setVisible(false);
-  }
-  if (m_formSubtitleLabel->visible()) {
-    m_formSubtitleLabel->measure(*renderer);
-  }
-  m_statusLabel->measure(*renderer);
-
-  const float subtitleGap = m_formSubtitleLabel->visible() ? (6.0f + m_formSubtitleLabel->height()) : 0.0f;
-  const float headerTopPadding = Style::spaceSm();
-  const float headerGlyphBlock = headerGlyphSize + Style::spaceMd();
-  const float headerToContentGap = Style::spaceLg();
-  const float headerBlockHeight = headerTopPadding + headerGlyphBlock + subtitleGap + headerToContentGap;
-
-  const float sessionRowH = rowHeight;
-  const float sessionRowGap = rowGap;
-
-  const float userBlockHeight = showsUserDropdown() ? rowHeight : 0.0f;
-  const float userPickerContentHeight = userBlockHeight + sessionRowGap + sessionRowH;
-  const float passwordContentHeight = Style::controlHeight() + sessionRowGap + sessionRowH;
-  const float contentBlockHeight = m_passwordVisible ? passwordContentHeight : userPickerContentHeight;
-
-  const bool hasStatus = !m_status.empty();
-  const std::string actualStatus = m_status;
-  m_statusLabel->setText("Xy");
-  m_statusLabel->measure(*renderer);
-  const float statusLineHeight = m_statusLabel->height();
-  m_statusLabel->setText(actualStatus);
-  m_statusLabel->measure(*renderer);
-
-  const float statusGap = Style::spaceSm();
-  const float statusBlockHeight = hasStatus ? (statusGap + statusLineHeight) : 0.0f;
-  const float panelTopPadding = panelPadding;
-  const float panelBottomPadding = panelPadding;
-  const float panelInnerHeight = headerBlockHeight + contentBlockHeight + statusBlockHeight;
-  const float minPanelHeight = 0.0f;
-  const float maxPanelHeight = std::max(minPanelHeight, sh - panelPadding * 2.0f);
-  const float panelHeight =
-      std::clamp(panelInnerHeight + panelTopPadding + panelBottomPadding, minPanelHeight, maxPanelHeight);
-  const float panelX = ox + std::round((sw - panelWidth) * 0.5f);
-  const float panelY = oy + std::round((sh - panelHeight) * 0.5f);
-  const float contentLeft = panelX + panelPadding;
-  const float contentWidth = panelWidth - panelPadding * 2.0f;
-
-  float headerY = panelY + panelTopPadding + headerTopPadding;
-
-  if (m_brandPane != nullptr) {
-    static_cast<RectNode*>(m_brandPane)->setVisible(false);
-  }
-
-  // Refresh text colors each layout for theme/scheme changes.
-  m_formSubtitleLabel->setColor(colorForRole(ColorRole::OnSurface));
-  if (m_brandTitleLabel != nullptr) {
-    m_brandTitleLabel->setColor(colorForRole(ColorRole::OnSurface));
-  }
-  if (m_brandSubtitleLabel != nullptr) {
-    m_brandSubtitleLabel->setColor(colorForRole(ColorRole::OnSurfaceVariant));
-  }
-  if (m_statusLabel != nullptr) {
-    m_statusLabel->setColor(
-        m_statusIsError ? colorForRole(ColorRole::Error) : colorForRole(ColorRole::OnSurfaceVariant)
-    );
-  }
-  if (m_configErrorBanner != nullptr && m_configErrorBanner->visible()) {
-    constexpr float kBannerPadding = 14.0f;
-    constexpr float kBannerMaxWidth = 960.0f;
-    const float bannerWidth = std::max(200.0f, std::min(sw - 80.0f, Style::scaled(kBannerMaxWidth)));
-    const float bannerContentWidth = bannerWidth - Style::scaled(kBannerPadding * 2.0f);
+  m_backdrop->setVisible(!m_hasWallpaper);
+  m_backdrop->setStyle({.fill = colorForRole(ColorRole::Surface), .radius = {}, .shadowExclusionRadius = {}});
+  m_panelDivider->setVisible(false);
+  float reservedTop = 0;
+  if (m_configErrorBanner->visible()) {
     m_configErrorHeading->setColor(colorForRole(ColorRole::Error));
-    m_configErrorHeading->setMaxWidth(bannerContentWidth);
-    m_configErrorHeading->measure(*renderer);
     m_configErrorLabel->setColor(colorForRole(ColorRole::OnSurface));
-    m_configErrorLabel->setMaxWidth(bannerContentWidth);
-    m_configErrorLabel->measure(*renderer);
-
-    const float padding = Style::scaled(kBannerPadding);
-    const float gap = Style::spaceSm();
-    const float bannerHeight = padding * 2.0f + m_configErrorHeading->height() + gap + m_configErrorLabel->height();
-    const float bannerX = std::round(ox + (sw - bannerWidth) * 0.5f);
-    const float bannerY = oy + Style::spaceLg();
-    m_configErrorBanner->setPosition(bannerX, bannerY);
-    m_configErrorBanner->setSize(bannerWidth, bannerHeight);
     m_configErrorBanner->setStyle(
-        RoundedRectStyle{
-            .fill = colorForRole(ColorRole::SurfaceVariant, 0.97f),
-            .border = colorForRole(ColorRole::Error, 0.75f),
-            .fillMode = FillMode::Solid,
-            .radius = Style::scaledRadiusXl(),
-            .softness = 1.0f,
-            .borderWidth = Style::borderWidth(),
-        }
+        {.fill = colorForRole(ColorRole::SurfaceContainer),
+         .border = colorForRole(ColorRole::Error),
+         .radius = 12,
+         .borderWidth = 1,
+         .shadowExclusionRadius = {}}
     );
-    m_configErrorHeading->setPosition(bannerX + padding, bannerY + padding);
-    m_configErrorLabel->setPosition(bannerX + padding, bannerY + padding + m_configErrorHeading->height() + gap);
+    const float bw = std::max(1.0F, std::min(sw - 24, 960.0F));
+    m_configErrorHeading->setMaxWidth(bw - 28);
+    m_configErrorHeading->measure(renderer);
+    m_configErrorLabel->setMaxWidth(bw - 28);
+    m_configErrorLabel->setMaxLines(2);
+    m_configErrorLabel->measure(renderer);
+    const float bh = 28 + m_configErrorHeading->height() + 8 + m_configErrorLabel->height();
+    const float bx = (sw - bw) / 2, by = 12;
+    m_configErrorBanner->setPosition(bx, by);
+    m_configErrorBanner->setSize(bw, bh);
+    m_configErrorHeading->setPosition(bx + 14, by + 14);
+    m_configErrorLabel->setPosition(bx + 14, by + 22 + m_configErrorHeading->height());
+    reservedTop = std::min(bh + 24, sh * .28F);
   }
-
-  syncHeaderUserAvatar(*renderer, headerGlyphSize, panelX, panelWidth, headerY);
-  headerY += headerGlyphBlock;
-
-  if (m_formSubtitleLabel->visible()) {
-    m_formSubtitleLabel->setPosition(
-        (std::round(panelX + (panelWidth - m_formSubtitleLabel->width()) * 0.5f)), (headerY)
+  const auto& state = m_model.state();
+  m_minimalLogin = minimalLogin();
+  const bool busy = state.authenticating && !state.waitingForInput;
+  const std::string name =
+      state.passwordVisible ? std::string(m_model.displayName(state.selectedUser)) : "Choose an account";
+  const std::string feedback = state.status == state.prompt ? "" : state.status;
+  LoginPanelView view{
+      .minimal = m_minimalLogin,
+      .passwordStep = state.passwordVisible,
+      .identitySearch = m_userMenuOpen,
+      .blocked = m_auth.inputBlocked(m_viewId),
+      .error = state.statusIsError,
+      .busy = busy,
+      .name = name.empty() ? state.username : name,
+      .username = state.username,
+      .prompt = state.prompt.empty() ? "Password" : state.prompt,
+      .feedback = feedback
+  };
+  auto settings = m_layoutConfig;
+  using Id = greeter::GreeterComponent;
+  auto& login = settings.components[0];
+  const float pw = std::min(
+      std::clamp(login.width.value_or(m_minimalLogin ? 360.0F : 420.0F), 280.0F, 640.0F), std::max(1.0F, sw - 32)
+  );
+  const float availableH = std::max(1.0F, sh - reservedTop - 32);
+  const float ph = m_loginComponent->measure(renderer, pw, availableH, view);
+  const float clockH = measureDefaultClocks(renderer, sw, sh - reservedTop);
+  if (!m_placeDefaultClocks || clockH <= 0)
+    settings.components[1].visible = false;
+  auto layout = greeter::resolveGreeterLayout(
+      settings, sw, sh - reservedTop, ph, m_minimalLogin, m_boundOutputName, m_outputIdentifier, clockH,
+      renderer.measureText(m_keyboardLayout, 13).width + 48
+  );
+  for (auto& rect : layout.components)
+    rect.y += reservedTop;
+  const auto geometry = m_loginComponent->layout(renderer, layout[Id::Login], view);
+  if (m_minimalLogin) {
+    for (Node* n : std::array<Node*, 11>{
+             m_userSelectBox, m_userSelectLabel, m_userSelectGlyph, m_userSelectArea, m_userMenuSearchField,
+             m_userSecondaryLabel, m_sessionSelectBox, m_sessionSelectLabel, m_sessionSelectGlyph, m_sessionSelectArea,
+             m_sessionCaptionLabel
+         })
+      n->setVisible(false);
+    if (m_userMenuOpen || m_sessionMenuOpen)
+      closeMenus();
+  } else {
+    layoutPanelUserSelector(
+        geometry.identity.x, geometry.identity.y, geometry.identity.width, geometry.identity.height
     );
-    headerY += subtitleGap;
+    layoutPanelSessionSelector(geometry.session.x, geometry.session.y, geometry.session.width, geometry.session.height);
   }
-  const float contentTop = panelY + panelTopPadding + headerBlockHeight;
-
-  if (m_panelDivider != nullptr)
-    m_panelDivider->setVisible(false);
-
-  m_loginPanel->setPosition((panelX), (panelY));
-  m_loginPanel->setSize(panelWidth, panelHeight);
-  m_loginPanel->setStyle(
-      RoundedRectStyle{
-          .fill = colorForRole(ColorRole::SurfaceVariant),
-          .border = colorForRole(ColorRole::Outline),
-          .fillMode = FillMode::Solid,
-          .radius = Style::scaledRadiusXl(),
-          .softness = 1.0f,
-          .borderWidth = Style::borderWidth(),
+  layoutUserAvatar(renderer, geometry.avatarX, geometry.avatarY, geometry.avatarSize);
+  if (m_userMenuOpen) {
+    m_headerUserGlyph->setVisible(false);
+    m_headerUserAvatar->setVisible(false);
+  }
+  m_loginButton->setEnabled(!view.blocked);
+  m_passwordField->setEnabled(!view.blocked && state.passwordVisible);
+  m_chromeComponent->layout(
+      renderer, layout, *m_brandLogo, m_brandLogoTexture.id != 0, m_keyboardLayout, sw, sh, m_hasWallpaper
+  );
+  const auto& appearance = layout[Id::Appearance];
+  m_schemeSelectButton->setVisible(appearance.visible);
+  if (appearance.visible) {
+    m_schemeSelectButton->setPosition(appearance.x, appearance.y);
+    m_schemeSelectButton->setSize(appearance.width, appearance.height);
+    m_schemeSelectButton->setControlHeight(appearance.height);
+    m_schemeSelectButton->layout(renderer);
+  } else if (m_schemeMenuOpen && m_widgetMenuAction != greeter::WidgetAction::Appearance) {
+    m_schemeMenuOpen = false;
+    clearSchemeMenu();
+  }
+  const auto& powerRect = layout[Id::Power];
+  m_powerMenuButton->setVisible(powerRect.visible);
+  if (powerRect.visible) {
+    m_powerMenuButton->setPosition(powerRect.x, powerRect.y);
+    m_powerMenuButton->setSize(powerRect.width, powerRect.height);
+    m_powerMenuButton->setControlHeight(powerRect.height);
+    m_powerMenuButton->layout(renderer);
+  } else if (m_powerMenuOpen && m_widgetMenuAction != greeter::WidgetAction::Power) {
+    closePowerMenu(false);
+  }
+  const auto transformNodes = [&](Id id, const auto& nodes) {
+    for (Node* node : nodes)
+      greeter::applyComponentTransform(*node, layout[id], layout.transforms[static_cast<unsigned>(id)]);
+  };
+  m_loginComponent->applyTransform(layout[Id::Login], layout.transforms[0]);
+  transformNodes(
+      Id::Login,
+      std::array<Node*, 14>{
+          m_userSelectBox, m_userSelectLabel, m_userSelectGlyph, m_userSelectArea, m_userMenuSearchField,
+          m_userSecondaryLabel, m_sessionSelectBox, m_sessionSelectLabel, m_sessionSelectGlyph, m_sessionSelectArea,
+          m_sessionCaptionLabel, m_panelDivider, m_headerUserGlyph, m_headerUserAvatar
       }
   );
-
-  const float buttonWidth = Style::controlHeight();
-  const float gap = Style::spaceSm();
-  const float inputWidth = std::max(120.0f, contentWidth - buttonWidth - gap);
-
-  const float selectorH = Style::controlHeightSm();
-  const float schemeW = measureIconSelectorWidth(m_schemeSelectIcon, m_schemeSelectGlyph);
-
-  // Determine scheme selector position based on config
-  float schemeX;
-  float schemeY;
-  if (m_schemeSelectorPosition == "hidden") {
-    // Hide all selector parts (always non-null after initialize())
-    m_schemeSelectBox->setVisible(false);
-    m_schemeSelectIcon->setVisible(false);
-    m_schemeSelectGlyph->setVisible(false);
-    m_schemeSelectArea->setVisible(false);
-    m_schemeSelectLabel->setVisible(false);
-  } else {
-    if (m_schemeSelectorPosition == "top-left") {
-      schemeX = ox + Style::spaceLg();
-      schemeY = oy + Style::spaceLg();
-    } else if (m_schemeSelectorPosition == "bottom-left") {
-      schemeX = ox + Style::spaceLg();
-      schemeY = oy + sh - selectorH - Style::spaceLg();
-    } else if (m_schemeSelectorPosition == "bottom-right") {
-      schemeX = ox + sw - schemeW - Style::spaceLg();
-      schemeY = oy + sh - selectorH - Style::spaceLg();
-    } else {
-      // Default: top-right
-      schemeX = ox + sw - schemeW - Style::spaceLg();
-      schemeY = oy + Style::spaceLg();
-    }
-    layoutSelector(
-        m_schemeSelectBox, m_schemeSelectIcon, m_schemeSelectGlyph, m_schemeSelectArea, schemeX, schemeY, schemeW,
-        selectorH
-    );
+  layoutDefaultClocks(layout);
+  transformNodes(Id::Branding, std::array<Node*, 1>{m_brandLogo});
+  transformNodes(Id::Power, std::array<Node*, 1>{m_powerMenuButton});
+  transformNodes(Id::Appearance, std::array<Node*, 1>{m_schemeSelectButton});
+  m_chromeComponent->applyKeyboardTransform(layout[Id::Keyboard], layout.transforms[5]);
+  if (m_widgetLayer) {
+    m_widgetLayer->setSize(sw, sh);
+    m_widgetLayer->layout(renderer);
+    m_widgetLayer->setActive(m_widgetsActive);
+    reconcileWidgetInput();
   }
-  if (m_schemeSelectLabel != nullptr) {
-    m_schemeSelectLabel->setVisible(false);
-  }
-
-  layoutPowerButtons(ox, oy, sw, sh);
-  layoutClock(ox, oy, sw, sh, panelX, panelY, panelWidth, panelHeight);
-
-  if (!m_passwordVisible && showsUserDropdown()) {
-    layoutPanelUserSelector(contentLeft, contentTop, contentWidth, rowHeight);
-  } else {
-    m_userSelectBox->setVisible(false);
-    if (m_userSelectIcon != nullptr) {
-      m_userSelectIcon->setVisible(false);
-    }
-    m_userSelectLabel->setVisible(false);
-    m_userSelectGlyph->setVisible(false);
-    m_userSelectArea->setVisible(false);
-    if (m_userMenuSearchField != nullptr) {
-      m_userMenuSearchField->setVisible(false);
-    }
-  }
-
-  const bool showPasswordStep = m_passwordVisible;
-  const bool showBackButton = showPasswordStep && showsUserDropdown();
-  const float buttonRadius = Style::scaledRadiusMd();
-  m_loginButton->setRadius(buttonRadius);
-  m_backButton->setRadius(buttonRadius);
-  m_passwordField->setVisible(showPasswordStep);
-  m_loginButton->setVisible(showPasswordStep);
-  m_backButton->setVisible(showBackButton);
-  if (showPasswordStep) {
-    if (showBackButton) {
-      const float backSize = Style::controlHeight();
-      m_backButton->setSize(backSize, backSize);
-      m_backButton->setPosition((contentLeft), (panelY + panelPadding));
-      m_backButton->layout(*renderer);
-      if (Glyph* backGlyph = m_backButton->glyph()) {
-        (void)backGlyph->measure(*renderer);
-        const auto glyphMetrics = renderer->measureGlyph(backGlyph->codepoint(), backGlyph->fontSize());
-        const float glyphW = glyphMetrics.right - glyphMetrics.left;
-        const float glyphH = glyphMetrics.bottom - glyphMetrics.top;
-        const float glyphY = std::round(backSize * 0.5f - (glyphMetrics.top + glyphMetrics.bottom) * 0.5f);
-        backGlyph->setPosition(std::round(backSize * 0.5f - (glyphMetrics.left + glyphMetrics.right) * 0.5f), glyphY);
-        backGlyph->setSize(std::max(glyphW, 1.0f), std::max(glyphH, 1.0f));
-      }
-    }
-
-    m_passwordField->setSize(inputWidth, 0.0f);
-    m_passwordField->setPosition((contentLeft), (contentTop));
-    m_passwordField->layout(*renderer);
-
-    m_loginButton->setSize(buttonWidth, Style::controlHeight());
-    m_loginButton->setPosition((contentLeft + inputWidth + gap), (contentTop));
-    m_loginButton->layout(*renderer);
-    if (Glyph* loginGlyph = m_loginButton->glyph()) {
-      (void)loginGlyph->measure(*renderer);
-      const auto glyphMetrics = renderer->measureGlyph(loginGlyph->codepoint(), loginGlyph->fontSize());
-      const float glyphW = glyphMetrics.right - glyphMetrics.left;
-      const float glyphH = glyphMetrics.bottom - glyphMetrics.top;
-      const float glyphY = std::round(Style::controlHeight() * 0.5f - (glyphMetrics.top + glyphMetrics.bottom) * 0.5f);
-      loginGlyph->setPosition(std::round(buttonWidth * 0.5f - (glyphMetrics.left + glyphMetrics.right) * 0.5f), glyphY);
-      loginGlyph->setSize(std::max(glyphW, 1.0f), std::max(glyphH, 1.0f));
-    }
-  } else {
-    m_backButton->setVisible(false);
-  }
-
-  const float sessionY = m_passwordVisible ? (contentTop + Style::controlHeight() + sessionRowGap)
-                                           : (contentTop + userBlockHeight + sessionRowGap);
-  layoutPanelSessionSelector(contentLeft, sessionY, contentWidth, sessionRowH);
-
-  if (hasStatus) {
-    const float statusY = contentTop + contentBlockHeight + statusGap;
-    m_statusLabel->setVisible(true);
-    m_statusLabel->setPosition((contentLeft), (statusY));
-  } else {
-    m_statusLabel->setVisible(false);
-  }
-
+  layoutPowerMenu(sw, sh);
   rebuildUserMenu();
   rebuildSessionMenu();
   rebuildSchemeMenu();
-
   rebuildFocusRing();
   applyMenuHighlight();
-
-  if (!m_isKeyboardOwner) {
+  if (!m_isKeyboardOwner)
     return;
-  }
-
-  // Keyboard focus is applied once interactive targets have valid layout.
-  const bool applyingInitialFocus = !m_initialFocusDone && !m_focusRing.empty();
-  if (applyingInitialFocus) {
+  if (m_powerMenuOpen && m_focusIndex < 0)
+    setFocusIndex(0);
+  if (!m_initialFocusDone && !m_focusRing.empty()) {
     setFocusIndex(defaultFocusIndex());
     m_initialFocusDone = true;
-  } else if (m_focusIndex < 0 && !m_focusRing.empty()) {
-    setFocusIndex(defaultFocusIndex());
-  } else {
-    syncFocusIndexFromFocused();
   }
-
-  if (applyingInitialFocus
-      && m_passwordVisible
-      && m_passwordField != nullptr
-      && m_passwordField->inputArea() != nullptr) {
-    m_inputDispatcher.setFocus(m_passwordField->inputArea());
-    syncFocusIndexFromFocused();
-  }
-
-  if (m_userMenuSearchFocusPending
-      && m_userMenuSearchField != nullptr
-      && m_userMenuSearchField->inputArea() != nullptr) {
+  if (m_userMenuSearchFocusPending && m_userMenuSearchField && m_userMenuSearchField->inputArea()) {
     m_inputDispatcher.setFocus(m_userMenuSearchField->inputArea());
     m_userMenuSearchFocusPending = false;
+  } else if (!menuOpen() && !m_powerMenuOpen && state.passwordVisible && m_inputDispatcher.focusedArea() == nullptr) {
+    m_inputDispatcher.setFocus(m_passwordField->inputArea());
   }
 }
 
-void GreeterSurface::tryAuthenticate() {
-  // Ignore re-submits while a request is already in flight.
-  if (m_greetdClient == nullptr || m_greetdUnavailable || m_sharedAuthBlocked || awaitingReply()) {
+void GreeterSurface::togglePowerMenu() {
+  if (m_powerMenuOpen) {
+    closePowerMenu();
     return;
   }
-  if (m_username.empty()) {
-    updateStatus("Enter a username", true);
-    commitImmediateFrame(false);
-    return;
-  }
-  if (m_password.empty() && !m_allowEmptyPassword) {
-    updateStatus("Enter a password", true);
-    commitImmediateFrame(false);
-    return;
-  }
-
-  if (!m_authSessionStarted) {
-    if (m_onAuthBeginRequested && !m_onAuthBeginRequested(this)) {
-      return;
-    }
-    // Arm the typed input (possibly empty) to answer the first secret prompt.
-    m_pendingResponse = m_password;
-    m_hasPendingResponse = true;
-    m_authenticating = true;
-    kLog.info("greetd: create_session for '{}'", m_username);
-    if (!m_greetdClient->requestCreateSession(m_username)) {
-      reportGreetdTransportError(
-          m_greetdClient->lastError().value_or(GreetdError{GreetdErrorType::Error, "failed to send request"})
-      );
-      return;
-    }
-    m_authSessionStarted = true;
-    m_pendingReplies.push_back(AuthRequest::CreateSession);
-    syncAuthInteractivity();
-    commitImmediateFrame(false);
-  } else if (m_secretPromptWaiting) {
-    postAuthResponse(m_password);
-  }
-}
-
-void GreeterSurface::onGreetdReadable() {
-  if (m_greetdClient == nullptr) {
-    return;
-  }
-  // Drain every frame currently buffered; readMessage() stops at nullopt.
-  for (;;) {
-    const std::optional<GreetdResponse> response = m_greetdClient->readMessage();
-    if (!response.has_value()) {
-      if (const auto error = m_greetdClient->lastError()) {
-        kLog.warn("greetd connection lost: {}", error->description);
-        reportGreetdTransportError(*error);
-      }
-      return;
-    }
-    handleGreetdResponse(*response);
-  }
-}
-
-void GreeterSurface::handleGreetdResponse(const GreetdResponse& response) {
-  if (m_pendingReplies.empty()) {
-    return; // unsolicited reply — nothing to correlate it with
-  }
-  const AuthRequest expected = m_pendingReplies.front();
-  m_pendingReplies.pop_front();
-
-  if (m_authCancelRequested && expected != AuthRequest::Cancel) {
-    // This reply belongs to the previous account. It must never supply a
-    // prompt or start a session for the newly displayed selection.
-    (void)resetAuthSession();
-    syncAuthInteractivity();
-    commitImmediateFrame(false);
-    return;
-  }
-
-  const char* reqName = expected == AuthRequest::CreateSession ? "create_session"
-      : expected == AuthRequest::PostAuthData                  ? "post_auth_data"
-      : expected == AuthRequest::StartSession                  ? "start_session"
-                                                               : "cancel_session";
-  const char* respName = response.type == GreetdResponseType::AuthMessage ? "auth_message"
-      : response.type == GreetdResponseType::Error                        ? "error"
-                                                                          : "success";
-  kLog.debug("greetd reply to {}: {}", reqName, respName);
-
-  // Cancel ack drained the queue; re-enable input it had locked.
-  if (expected == AuthRequest::Cancel) {
-    if (m_authCancelRequested) {
-      if (response.type != GreetdResponseType::Success) {
-        reportGreetdTransportError(
-            response.type == GreetdResponseType::Error
-                ? response.error
-                : GreetdError{GreetdErrorType::Error, "Unexpected response while cancelling authentication"}
-        );
-        return;
-      }
-      m_authCancelRequested = false;
-      updateStatus("", false);
-      notifyStateChanged();
-    }
-    if (m_onAuthEnded) {
-      m_onAuthEnded(this);
-    }
-    syncAuthInteractivity();
-    commitImmediateFrame(false);
-    return;
-  }
-
-  switch (response.type) {
-  case GreetdResponseType::Error:
-    onAuthError(response.error);
-    return;
-  case GreetdResponseType::AuthMessage:
-    handleAuthMessage(response.authMessage);
-    return;
-  case GreetdResponseType::Success:
-    if (expected == AuthRequest::StartSession) {
-      kLog.info("session start confirmed, exiting greeter");
-      if (m_onExitRequested) {
-        m_onExitRequested();
-      }
-    } else {
-      // Auth finished; launch the session.
-      beginSessionStart();
-    }
-    return;
-  }
-}
-
-void GreeterSurface::handleAuthMessage(const GreetdAuthMessage& message) {
-  const char* typeName = message.type == GreetdAuthMessageType::Secret ? "secret"
-      : message.type == GreetdAuthMessageType::Visible                 ? "visible"
-      : message.type == GreetdAuthMessageType::Error                   ? "error"
-                                                                       : "info";
-  kLog.info("PAM {} message: {}", typeName, message.message);
-
-  if (message.type == GreetdAuthMessageType::Info || message.type == GreetdAuthMessageType::Error) {
-    const bool isError = message.type == GreetdAuthMessageType::Error;
-    if (!message.message.empty()) {
-      updateStatus(message.message, isError);
-    }
-    if (isError) {
-      clearPasswordInput();
-    }
-    // Ack without a credential to resume PAM; paint now so the message shows.
-    if (!m_greetdClient->requestPostAuthData(std::nullopt)) {
-      reportGreetdTransportError(
-          m_greetdClient->lastError().value_or(GreetdError{GreetdErrorType::Error, "failed to send request"})
-      );
-      return;
-    }
-    m_pendingReplies.push_back(AuthRequest::PostAuthData);
-    syncAuthInteractivity();
-    commitImmediateFrame(false);
-    return;
-  }
-
-  // Secret / Visible prompt. Answer with already-submitted input if we have it
-  // (empty is allowed), otherwise surface the prompt and wait for the user.
-  if (m_hasPendingResponse) {
-    const std::string response = m_pendingResponse;
-    m_hasPendingResponse = false;
-    m_pendingResponse.clear();
-    postAuthResponse(response);
-    return;
-  }
-
-  m_secretPromptWaiting = true;
-  if (!message.message.empty()) {
-    updateStatus(message.message, false);
-  }
-  syncAuthInteractivity();
-  commitImmediateFrame(false);
-}
-
-void GreeterSurface::postAuthResponse(const std::string& data) {
-  kLog.debug("greetd: post_auth_data ({} bytes)", data.size());
-  if (!m_greetdClient->requestPostAuthData(data)) {
-    reportGreetdTransportError(
-        m_greetdClient->lastError().value_or(GreetdError{GreetdErrorType::Error, "failed to send request"})
-    );
-    return;
-  }
-  clearPasswordInput();
-  m_secretPromptWaiting = false;
-  m_pendingReplies.push_back(AuthRequest::PostAuthData);
-  syncAuthInteractivity();
-  commitImmediateFrame(false);
-}
-
-void GreeterSurface::syncAuthInteractivity() {
-  const bool busy = m_greetdUnavailable || m_sharedAuthBlocked || m_authCancelRequested || awaitingReply();
-  if (m_passwordField != nullptr) {
-    m_passwordField->setEnabled(!busy);
-  }
-  if (m_loginButton != nullptr) {
-    m_loginButton->setEnabled(!busy);
-  }
-}
-
-void GreeterSurface::setSharedAuthBlocked(const bool blocked) {
-  if (m_sharedAuthBlocked == blocked) {
-    return;
-  }
-  m_sharedAuthBlocked = blocked;
-  syncAuthInteractivity();
-  commitImmediateFrame(false);
-}
-
-void GreeterSurface::setGreetdUnavailable(const std::string_view reason) {
-  m_greetdUnavailable = true;
-  m_authCancelRequested = false;
-  m_authenticating = false;
-  m_authSessionStarted = false;
-  m_secretPromptWaiting = false;
-  m_hasPendingResponse = false;
-  m_pendingResponse.clear();
-  m_pendingReplies.clear();
-  clearPasswordInput();
-  syncAuthInteractivity();
-  updateStatus(std::string(reason), true);
-  commitImmediateFrame(false);
-}
-
-void GreeterSurface::beginSessionStart() {
-  kLog.info("authentication successful");
-
-  savePreferences();
-
-  if (m_greetdClient == nullptr) {
-    kLog.error("no greetd client to start session");
-    return;
-  }
-
-  GreetdSessionCommand cmd;
-  greeter::SessionOption session{
-      .name = "Shell", .desktopId = {}, .command = "/bin/sh", .desktopNames = {}, .sessionType = "tty"
-  };
-  if (!m_sessions.empty() && m_selectedSession < m_sessions.size()) {
-    session = m_sessions[m_selectedSession];
-  }
-
-  // greetd cmd is argv; Exec= may be multiple tokens (e.g. "dbus-run-session gnome-session").
-  // x11 sessions are wrapped in noctalia-greeter-xsession to bootstrap Xorg first.
-  {
-    const std::vector<std::string> argv = greeter::sessionArgv(session);
-    if (argv.empty()) {
-      kLog.error("session '{}' has empty Exec", session.name);
-      m_authenticating = false;
-      clearPasswordInput();
-      updateStatus("Failed to start session: empty command", true);
-      if (!resetAuthSession()) {
-        return;
-      }
-      syncAuthInteractivity();
-      commitImmediateFrame(false);
-      return;
-    }
-    cmd.command = argv.front();
-    cmd.arguments.assign(argv.begin() + 1, argv.end());
-  }
-  cmd.environment = greeter::sessionStartEnvironment(session);
-  {
-    std::string envSummary;
-    for (const auto& entry : cmd.environment) {
-      if (!envSummary.empty()) {
-        envSummary += ' ';
-      }
-      envSummary += entry.key + '=' + entry.value;
-    }
-    kLog.info(
-        "greetd: start_session session='{}' cmd='{}' args={} env=[{}]", session.name, cmd.command, cmd.arguments.size(),
-        envSummary
-    );
-  }
-
-  if (!m_greetdClient->requestStartSession(cmd)) {
-    reportGreetdTransportError(
-        m_greetdClient->lastError().value_or(GreetdError{GreetdErrorType::Error, "failed to send request"})
-    );
-    return;
-  }
-
-  m_pendingReplies.push_back(AuthRequest::StartSession);
-}
-
-bool GreeterSurface::cancelAuthentication() {
-  if (!m_pendingReplies.empty() && m_pendingReplies.front() == AuthRequest::StartSession) {
-    return false;
-  }
-  if (m_authCancelRequested || (!m_authSessionStarted && !awaitingReply())) {
-    return true;
-  }
-  m_authCancelRequested = true;
-  m_authenticating = false;
-  m_secretPromptWaiting = false;
-  m_hasPendingResponse = false;
-  m_pendingResponse.clear();
-  clearPasswordInput();
-  updateStatus(kAuthCancelStatus, false);
-  // IPC is lockstep. Drain the outstanding reply before sending cancel, and
-  // keep the shared owner through both that reply and the cancel ack.
-  const bool cancelled = awaitingReply() || resetAuthSession();
-  syncAuthInteractivity();
-  commitImmediateFrame(false);
-  return cancelled;
-}
-
-bool GreeterSurface::resetAuthSession() {
-  if (m_greetdClient != nullptr && m_authSessionStarted) {
-    if (!m_greetdClient->requestCancelSession()) {
-      m_authSessionStarted = false;
-      reportGreetdTransportError(
-          m_greetdClient->lastError().value_or(GreetdError{GreetdErrorType::Error, "failed to send request"})
-      );
-      return false;
-    }
-    // Track the ack so a later create_session reply is not mistaken for it.
-    m_pendingReplies.push_back(AuthRequest::Cancel);
-    m_authSessionStarted = false;
-    return true;
-  }
-  m_authSessionStarted = false;
-  if (m_onAuthEnded) {
-    m_onAuthEnded(this);
-  }
-  return true;
-}
-
-void GreeterSurface::clearPasswordInput() {
-  m_password.clear();
-  if (m_passwordField != nullptr) {
-    m_passwordField->setValue("");
-  }
-}
-
-void GreeterSurface::onAuthError(const GreetdError& error) {
-  m_authenticating = false;
-  m_secretPromptWaiting = false;
-  m_hasPendingResponse = false;
-  m_pendingResponse.clear();
-  m_pendingReplies.clear();
-  clearPasswordInput();
-  updateStatus(error.description, true);
-  kLog.warn("authentication failed: {}", error.description);
-  if (!resetAuthSession()) {
-    return;
-  }
-  syncAuthInteractivity();
-  commitImmediateFrame(false);
-}
-
-void GreeterSurface::reportGreetdTransportError(const GreetdError& error) {
-  if (m_onGreetdTransportError) {
-    m_onGreetdTransportError(error);
-    return;
-  }
-  if (m_greetdClient != nullptr) {
-    m_greetdClient->disconnect();
-  }
-  setGreetdUnavailable("Login service is unavailable. Restart greetd.");
-}
-
-void GreeterSurface::updateStatus(const std::string& text, bool isError) {
-  // Empty text clears the line; non-empty text shows as an error or, for PAM
-  // info prompts, as a neutral hint rather than being discarded.
-  m_status = text;
-  m_statusIsError = isError;
-  if (m_statusLabel != nullptr) {
-    m_statusLabel->setText(text);
-    m_statusLabel->setColor(colorForRole(isError ? ColorRole::Error : ColorRole::OnSurfaceVariant));
-  }
+  closeMenus();
+  m_powerMenuOpen = true;
+  m_inputDispatcher.setFocus(nullptr);
   requestLayout();
 }
-
-void GreeterSurface::loadUsers() {
-  m_users.clear();
-  m_userUids.clear();
-  m_userIconPaths.clear();
-  static const std::unordered_set<std::string> kHiddenSystemUsers = {
-      "greeter", "greetd", "sddm", "lightdm", "gdm", "nobody",
-  };
-
-  std::unordered_set<std::string> seen;
-
-  // Prefer AccountsService cached users (same source as ReGreet) so FreeIPA /
-  // LDAP accounts that have logged in here appear even when NSS enumeration
-  // does not list them.
-  const auto cachedUsers = accounts::listCachedUsers();
-  for (const auto& cached : cachedUsers) {
-    if (cached.username.empty() || kHiddenSystemUsers.contains(cached.username)) {
-      continue;
-    }
-    if (!seen.insert(cached.username).second) {
-      continue;
-    }
-    m_users.push_back(cached.username);
-    m_userUids.push_back(cached.uid);
-    m_userIconPaths.push_back(cached.iconPath);
-  }
-  if (!cachedUsers.empty()) {
-    kLog.info("AccountsService: {} cached user(s), {} after filters", cachedUsers.size(), m_users.size());
-  }
-
-  int userEnumerationErrno = 0;
-  ::setpwent();
-  while (true) {
-    errno = 0;
-    struct passwd* pw = ::getpwent();
-    if (pw == nullptr) {
-      userEnumerationErrno = errno;
-      break;
-    }
-
-    if (pw->pw_name == nullptr || pw->pw_shell == nullptr) {
-      continue;
-    }
-
-    std::string user = pw->pw_name;
-    std::string shell = pw->pw_shell;
-    uid_t uid = pw->pw_uid;
-
-    if (uid < 1000 || kHiddenSystemUsers.contains(user)) {
-      continue;
-    }
-    if (shell.find("nologin") != std::string::npos || shell.find("false") != std::string::npos) {
-      continue;
-    }
-    if (!seen.insert(user).second) {
-      continue;
-    }
-    m_users.push_back(user);
-    m_userUids.push_back(uid);
-    m_userIconPaths.push_back(accounts::iconFileForUid(uid).value_or(""));
-  }
-  ::endpwent();
-
-  if (userEnumerationErrno != 0) {
-    kLog.warn("failed to enumerate NSS users: {}", std::strerror(userEnumerationErrno));
-  }
-
-  if (m_users.empty()) {
-    m_users.push_back("greeter");
-    m_userUids.push_back(0);
-    m_userIconPaths.push_back("");
-  }
-
-  appendDummyUsers(m_users, m_userUids);
-  while (m_userIconPaths.size() < m_users.size()) {
-    m_userIconPaths.push_back("");
-  }
-
-  m_selectedUser = 0;
-  setUsername(m_users[m_selectedUser]);
+void GreeterSurface::closePowerMenu(bool restoreTriggerFocus) {
+  auto* trigger = m_widgetMenuTrigger != nullptr && liveWidgetInput(m_widgetMenuTrigger)
+      ? m_widgetMenuTrigger
+      : m_powerMenuButton->inputArea();
+  m_powerMenuOpen = false;
+  clearWidgetMenuTrigger();
+  m_inputDispatcher.setFocus(restoreTriggerFocus ? trigger : menuReturnFocusTarget());
+  syncFocusIndexFromFocused();
+  requestLayout();
 }
-
-void GreeterSurface::loadSessions() {
-  m_sessions = greeter::discoverSessions();
-  m_selectedSession = 0;
+void GreeterSurface::requestPowerAction(int action) {
+  closePowerMenu(false);
+  if (action == 1)
+    power::suspend();
+  else if (action == 2)
+    power::reboot();
+  else if (action == 3)
+    power::powerOff();
+  else if (action == 4)
+    power::rebootToFirmwareSetup();
+}
+void GreeterSurface::layoutPowerMenu(float sw, float sh) {
+  for (Node* node : std::array<Node*, 6>{
+           m_powerPanel, m_powerTitle, m_suspendButton, m_rebootButton, m_shutdownButton, m_firmwareButton
+       })
+    if (node)
+      node->setVisible(false);
+  if (!m_powerMenuOpen)
+    return;
+  const float w = std::min(280.0F, sw - 24);
+  std::vector<Button*> actions;
+  if (power::hasSyncedAction("suspend"))
+    actions.push_back(m_suspendButton);
+  if (power::hasSyncedAction("reboot"))
+    actions.push_back(m_rebootButton);
+  if (power::hasSyncedAction("shutdown"))
+    actions.push_back(m_shutdownButton);
+  if (m_firmwareButton)
+    actions.push_back(m_firmwareButton);
+  const float gap = 4;
+  const float rowH =
+      std::min(38.0F, std::max(24.0F, (sh - 100) / static_cast<float>(std::max(std::size_t{1}, actions.size())) - gap));
+  const float h = 52 + (rowH + gap) * static_cast<float>(actions.size()) + 12;
+  const auto anchor = popupAnchor(m_powerMenuButton, greeter::WidgetAction::Power);
+  const auto bounds = greeter::placeGreeterPopup(anchor, w, h, sw, sh, anchor.y > sh / 2);
+  const float x = bounds.x, y = bounds.y;
+  m_powerPanel->setVisible(true);
+  m_powerPanel->setPosition(x, y);
+  m_powerPanel->setSize(bounds.width, bounds.height);
+  m_powerPanel->setCardStyle(1, 1, Style::popupBordersEnabled());
+  m_powerPanel->setStyleRadius(Style::radiusLg, 1);
+  m_powerShadow->setVisible(Style::popupShadowsEnabled());
+  m_powerShadow->setFrameSize(bounds.width, bounds.height);
+  m_powerShadow->setStyle(
+      surface_shadow::style(
+          ShadowStyle{.alpha = 0.35F}, 1, surface_shadow::Shape{.radius = Radii(Style::scaledRadiusLg())}
+      )
+  );
+  m_powerTitle->setVisible(true);
+  m_powerTitle->setText("Power");
+  m_powerTitle->setFontSize(16);
+  m_powerTitle->setFontWeight(FontWeight::Medium);
+  m_powerTitle->setColor(colorForRole(ColorRole::OnSurface));
+  m_powerTitle->setMaxWidth(w - 32);
+  m_powerTitle->measure(*m_renderer);
+  m_powerTitle->setPosition(x + 16, y + 16);
+  for (std::size_t i = 0; i < actions.size(); i++) {
+    auto* button = actions[i];
+    button->setVisible(true);
+    button->setZIndex(102);
+    button->setVariant(ButtonVariant::Ghost);
+    button->setContentAlign(ButtonContentAlign::Start);
+    button->setFontSize(14);
+    button->setRadius(Style::scaledRadiusSm());
+    button->setControlHeight(rowH);
+    button->setPosition(x + 12, y + 52 + static_cast<float>(i) * (rowH + gap));
+    button->setSize(w - 24, rowH);
+    button->layout(*m_renderer);
+  }
 }
 
 void GreeterSurface::refreshSelectionLabels() {
   if (m_userSelectLabel != nullptr) {
-    const std::string userLabel = m_users.empty() ? "(none)" : m_users[std::min(m_selectedUser, m_users.size() - 1)];
-    m_userSelectLabel->setText(userLabel);
+    const std::string userLabel = m_model.users().empty()
+        ? "(none)"
+        : m_model.users()[std::min(m_model.state().selectedUser, m_model.users().size() - 1)];
+    m_userSelectLabel->setText(
+        m_model.users().empty() ? "Choose an account" : m_model.displayName(m_model.state().selectedUser)
+    );
+    m_userSecondaryLabel->setText(userLabel);
     m_userSelectLabel->setColor(colorForRole(ColorRole::OnSurface));
   }
   if (m_sessionSelectLabel != nullptr) {
-    const std::string sessionLabel =
-        m_sessions.empty() ? "/bin/sh" : m_sessions[std::min(m_selectedSession, m_sessions.size() - 1)].name;
+    const std::string sessionLabel = m_model.sessions().empty()
+        ? "/bin/sh"
+        : m_model.sessions()[std::min(m_model.state().selectedSession, m_model.sessions().size() - 1)].name;
     m_sessionSelectLabel->setText(sessionLabel);
   }
   if (m_userSelectGlyph != nullptr) {
@@ -1913,46 +1151,16 @@ void GreeterSurface::refreshSelectionLabels() {
   }
   syncPanelUserChrome();
   syncPanelSessionChrome();
-  if (m_schemeSelectLabel != nullptr) {
-    const std::string schemeLabel =
-        m_schemeNames.empty() ? "Noctalia" : m_schemeNames[std::min(m_selectedScheme, m_schemeNames.size() - 1)];
-    m_schemeSelectLabel->setText(schemeLabel);
-    m_schemeSelectLabel->setColor(colorForRole(ColorRole::OnSurface));
-  }
-  if (m_schemeSelectGlyph != nullptr) {
-    m_schemeSelectGlyph->setColor(colorForRole(ColorRole::OnSurfaceVariant));
-  }
-  if (m_schemeSelectIcon != nullptr) {
-    m_schemeSelectIcon->setColor(colorForRole(ColorRole::OnSurfaceVariant));
-  }
-  applySelectorBoxStyle(m_schemeSelectBox, m_schemeSelectArea);
-}
-
-void GreeterSurface::buildSchemeNames() {
-  m_schemeNames.clear();
-  m_syncedAppearance = loadGreeterSyncedAppearance();
-  m_wallpaperAppearance = loadGreeterWallpaperAppearance();
-  if (m_syncedAppearance.has_value()) {
-    m_schemeNames.emplace_back(greeter::appearance::kSyncedSchemeDisplayName);
-    m_selectedScheme = 0;
-  }
-
-  for (const auto& builtinPalette : noctalia::theme::builtinPalettes()) {
-    m_schemeNames.emplace_back(builtinPalette.name);
-    if (!m_syncedAppearance.has_value() && builtinPalette.name == "Noctalia") {
-      m_selectedScheme = m_schemeNames.size() - 1;
-    }
-  }
 }
 
 bool GreeterSurface::isSyncedScheme(const std::size_t schemeIndex) const {
-  return schemeIndex < m_schemeNames.size()
-      && m_schemeNames[schemeIndex] == greeter::appearance::kSyncedSchemeDisplayName;
+  return schemeIndex < m_model.schemeNames().size()
+      && m_model.schemeNames()[schemeIndex] == greeter::appearance::kSyncedSchemeDisplayName;
 }
 
 std::optional<std::size_t> GreeterSurface::findSchemeIndex(const std::string_view name) const {
-  for (std::size_t i = 0; i < m_schemeNames.size(); ++i) {
-    if (m_schemeNames[i] == name) {
+  for (std::size_t i = 0; i < m_model.schemeNames().size(); ++i) {
+    if (m_model.schemeNames()[i] == name) {
       return i;
     }
   }
@@ -1964,6 +1172,9 @@ void GreeterSurface::setBoundOutputName(std::string outputName) {
     return;
   }
   m_boundOutputName = std::move(outputName);
+  if (m_renderContext)
+    loadPreferences();
+  m_widgetsDirty = true;
   applyConfiguredWallpaper();
   requestLayout();
 }
@@ -2011,11 +1222,11 @@ void GreeterSurface::applyConfiguredWallpaper() {
 }
 
 void GreeterSurface::applyScheme(const std::size_t schemeIndex) {
-  if (schemeIndex >= m_schemeNames.size()) {
+  if (schemeIndex >= m_model.schemeNames().size()) {
     return;
   }
 
-  m_selectedScheme = schemeIndex;
+  m_appliedScheme = schemeIndex;
   if (isSyncedScheme(schemeIndex)) {
     if (!m_syncedAppearance.has_value()) {
       m_syncedAppearance = loadGreeterSyncedAppearance();
@@ -2036,24 +1247,22 @@ void GreeterSurface::applyScheme(const std::size_t schemeIndex) {
     return;
   }
 
-  if (const auto* builtinPalette = noctalia::theme::findBuiltinPalette(m_schemeNames[schemeIndex])) {
+  if (const auto* builtinPalette = noctalia::theme::findBuiltinPalette(m_model.schemeNames()[schemeIndex])) {
     setPalette(builtinPalette->dark.palette);
   }
   Style::setCornerRadiusScale(1.0f);
   applyConfiguredWallpaper();
 }
 
-void GreeterSurface::syncHeaderUserAvatar(
-    Renderer& renderer, const float size, const float panelX, const float panelWidth, const float headerY
-) {
-  const bool canShowAvatar = !m_users.empty()
-      && m_selectedUser < m_users.size()
-      && m_selectedUser < m_userIconPaths.size()
+void GreeterSurface::layoutUserAvatar(Renderer& renderer, const float x, const float y, const float size) {
+  const bool canShowAvatar = !m_model.users().empty()
+      && m_model.state().selectedUser < m_model.users().size()
+      && m_model.state().selectedUser < m_model.userIconPaths().size()
       && m_headerUserAvatar != nullptr
       && m_renderContext != nullptr;
-  const std::string iconPath = canShowAvatar ? m_userIconPaths[m_selectedUser] : std::string{};
+  const std::string iconPath = canShowAvatar ? m_model.userIconPaths()[m_model.state().selectedUser] : std::string{};
   // size is logical; decode at buffer resolution so HiDPI outputs stay sharp.
-  const int avatarPixelSize = canShowAvatar ? static_cast<int>(std::lround(size * m_renderContext->renderScale())) : 0;
+  const int avatarPixelSize = canShowAvatar ? static_cast<int>(std::lround(size * renderer.renderScale())) : 0;
 
   if (canShowAvatar
       && !iconPath.empty()
@@ -2064,7 +1273,7 @@ void GreeterSurface::syncHeaderUserAvatar(
     }
     m_loadedHeaderAvatarPath = iconPath;
     m_loadedHeaderAvatarPixelSize = avatarPixelSize;
-    m_headerAvatarTexture = m_renderContext->textureManager().loadFromFile(iconPath, avatarPixelSize, true);
+    m_headerAvatarTexture = loadGreeterTexture(m_renderContext->textureManager(), iconPath, avatarPixelSize, true);
   }
 
   if (!canShowAvatar || iconPath.empty() || m_headerAvatarTexture.id == 0) {
@@ -2076,10 +1285,9 @@ void GreeterSurface::syncHeaderUserAvatar(
       m_headerUserGlyph->setGlyphSize(size);
       m_headerUserGlyph->setColor(colorForRole(ColorRole::OnSurface));
       (void)m_headerUserGlyph->measure(renderer);
-      const auto glyphMetrics = renderer.measureGlyph(m_headerUserGlyph->codepoint(), m_headerUserGlyph->fontSize());
-      const float glyphY = headerY + std::round(size * 0.5f - (glyphMetrics.top + glyphMetrics.bottom) * 0.5f);
       m_headerUserGlyph->setPosition(
-          std::round(panelX + panelWidth * 0.5f - (glyphMetrics.left + glyphMetrics.right) * 0.5f), glyphY
+          x + std::round((size - m_headerUserGlyph->width()) / 2),
+          y + std::round((size - m_headerUserGlyph->height()) / 2)
       );
     }
     return;
@@ -2089,16 +1297,14 @@ void GreeterSurface::syncHeaderUserAvatar(
     m_headerUserGlyph->setVisible(false);
   }
 
-  const float avatarX = std::round(panelX + panelWidth * 0.5f - size * 0.5f);
-  const float avatarY = headerY;
   m_headerUserAvatar->setTextureId(m_headerAvatarTexture.id);
   m_headerUserAvatar->setTextureSize(m_headerAvatarTexture.width, m_headerAvatarTexture.height);
   m_headerUserAvatar->setTint({1.0f, 1.0f, 1.0f, 1.0f});
   m_headerUserAvatar->setRadius(size * 0.5f);
-  m_headerUserAvatar->setBorder(colorForRole(ColorRole::Primary), Style::borderWidth() * kHeaderAvatarBorderScale);
+  m_headerUserAvatar->setBorder(colorForRole(ColorRole::Primary), Style::borderWidth * kHeaderAvatarBorderScale);
   m_headerUserAvatar->setFitMode(ImageFitMode::Cover);
   m_headerUserAvatar->setSize(size, size);
-  m_headerUserAvatar->setPosition(avatarX, avatarY);
+  m_headerUserAvatar->setPosition(x, y);
   m_headerUserAvatar->setVisible(true);
 }
 
@@ -2137,7 +1343,7 @@ void GreeterSurface::syncWallpaperTexture() {
   } else if (!m_wallpaperPath.empty()) {
     std::error_code ec;
     if (std::filesystem::is_regular_file(m_wallpaperPath, ec) && !ec) {
-      m_wallpaperTexture = m_renderContext->textureManager().loadFromFile(m_wallpaperPath, 0, true);
+      m_wallpaperTexture = loadGreeterTexture(m_renderContext->textureManager(), m_wallpaperPath, 0, true);
       if (m_wallpaperTexture.id != 0) {
         m_wallpaper->setTextures(
             m_wallpaperTexture.id, {}, static_cast<float>(m_wallpaperTexture.width),
@@ -2167,67 +1373,20 @@ void GreeterSurface::syncWallpaperTexture() {
 
 void GreeterSurface::loadPreferences() {
   const auto prefs = greeter::loadGreeterPreferences();
-  m_allowEmptyPassword = prefs.allowEmptyPassword;
-  const auto initialSession = greeter::resolveInitialSessionName(prefs);
-
-  if (initialSession.has_value()) {
-    if (const auto index = greeter::findSessionIndex(m_sessions, *initialSession)) {
-      m_selectedSession = *index;
-    }
-  }
-
-  if (prefs.scheme.has_value()) {
-    for (std::size_t i = 0; i < m_schemeNames.size(); ++i) {
-      if (m_schemeNames[i] == *prefs.scheme) {
-        m_selectedScheme = i;
-        break;
-      }
-    }
-  }
-
-  m_hideLogo = prefs.hideLogo;
-  m_powerButtonsPosition = prefs.powerButtonsPosition.value_or("bottom-right");
-  m_schemeSelectorPosition = prefs.schemeSelectorPosition.value_or("top-right");
-  m_clockEnabled = prefs.clockEnabled;
-  m_clockPosition = prefs.clockPosition;
-  m_clockTimeFormat = prefs.clockTimeFormat;
-  m_clockDateFormat = prefs.clockDateFormat;
-  m_clockTimeFontSize = prefs.clockTimeFontSize;
-  m_clockDateFontSize = prefs.clockDateFontSize;
-}
-
-void GreeterSurface::savePreferences() const {
-  greeter::GreeterPreferences prefs;
-  if (m_selectedSession < m_sessions.size()) {
-    prefs.session = m_sessions[m_selectedSession].name;
-  }
-  if (m_selectedScheme < m_schemeNames.size()) {
-    prefs.scheme = m_schemeNames[m_selectedScheme];
-  }
-
-  if (!greeter::saveGreeterPreferences(prefs)) {
-    kLog.warn("failed to save sync.toml (check permissions on {})", greeter::greeterSyncPath().string());
-  }
-}
-
-void GreeterSurface::toggleUserMenu() {
-  if (m_userMenuOpen) {
-    m_userMenuOpen = false;
-    m_userMenuSearchQuery.clear();
-    if (m_userMenuSearchField != nullptr) {
-      m_userMenuSearchField->setValue("");
-    }
-  } else {
-    openUserMenu();
-    return;
-  }
-  requestLayout();
+  m_layoutConfig = greeter::effectiveGreeterLayout(prefs, m_boundOutputName, m_outputIdentifier);
+  auto profile = greeter::resolveGreeterWidgetProfile(prefs, m_boundOutputName, m_outputIdentifier);
+  m_widgets = greeter::WidgetCollection{std::move(profile.instances)};
+  m_placeDefaultClocks = profile.placeDefaultClocks;
+  if (prefs.administratorWidgets)
+    m_layoutConfig.components[1] = {};
+  m_widgetsDirty = true;
 }
 
 void GreeterSurface::openUserMenu() {
-  if (m_userMenuOpen || m_passwordVisible || !showsUserDropdown()) {
+  if (m_userMenuOpen || !showsUserDropdown()) {
     return;
   }
+  clearWidgetMenuTrigger();
   m_userMenuOpen = true;
   m_sessionMenuOpen = false;
   clearSessionMenu();
@@ -2241,6 +1400,9 @@ void GreeterSurface::openUserMenu() {
 }
 
 void GreeterSurface::toggleSessionMenu() {
+  clearWidgetMenuTrigger();
+  if (m_minimalLogin)
+    return;
   m_sessionMenuOpen = !m_sessionMenuOpen;
   if (m_sessionMenuOpen) {
     m_userMenuOpen = false;
@@ -2254,9 +1416,10 @@ void GreeterSurface::toggleSessionMenu() {
   requestLayout();
 }
 
-void GreeterSurface::toggleSchemeMenu() {
+void GreeterSurface::toggleSchemeMenu(bool fromWidget) {
+  clearWidgetMenuTrigger();
   // Don't toggle the menu if the selector is hidden
-  if (m_schemeSelectorPosition == "hidden" && m_schemeMenuOpen) {
+  if (!fromWidget && !m_schemeSelectArea->visible()) {
     m_schemeMenuOpen = false;
     requestLayout();
     return;
@@ -2275,9 +1438,11 @@ void GreeterSurface::toggleSchemeMenu() {
 }
 
 void GreeterSurface::closeMenus() {
+  clearWidgetMenuTrigger();
   m_userMenuOpen = false;
   m_sessionMenuOpen = false;
   m_schemeMenuOpen = false;
+  m_powerMenuOpen = false;
   m_userMenuSearchQuery.clear();
   m_menuHighlight = -1;
   clearUserMenu();
@@ -2291,39 +1456,41 @@ InputArea* GreeterSurface::menuReturnFocusTarget() const {
   // previous focus: a click focuses the selector before its handler runs, so
   // "where focus was" is already the selector itself. Naming the password field
   // outright keeps keyboard, focus-ring and pointer opens behaving alike.
-  if (!m_passwordVisible || m_passwordField == nullptr) {
+  if (!m_model.state().passwordVisible || m_passwordField == nullptr) {
     return nullptr;
   }
   return m_passwordField->inputArea();
 }
 
-void GreeterSurface::closeMenusAndRestoreFocus() {
+void GreeterSurface::closeMenusAndRestoreFocus(bool restoreWidgetTrigger) {
+  const bool widgetMenu = m_widgetMenuTrigger != nullptr;
+  auto* widgetTarget = restoreWidgetTrigger && liveWidgetInput(m_widgetMenuTrigger) ? m_widgetMenuTrigger : nullptr;
   InputArea* owner = m_userMenuOpen ? m_userSelectArea
       : m_sessionMenuOpen           ? m_sessionSelectArea
       : m_schemeMenuOpen            ? m_schemeSelectArea
                                     : nullptr;
   InputArea* target = owner;
-  // The user menu belongs to the step before the password field exists.
-  if (m_sessionMenuOpen || m_schemeMenuOpen) {
-    if (InputArea* passwordArea = menuReturnFocusTarget(); passwordArea != nullptr) {
-      target = passwordArea;
-    }
+  // Browsing a menu preserves an already selected account and its form.
+  if (InputArea* passwordArea = menuReturnFocusTarget(); passwordArea != nullptr) {
+    target = passwordArea;
   }
+  if (widgetTarget != nullptr)
+    target = widgetTarget;
   closeMenus();
-  if (target != nullptr) {
+  if (target != nullptr || widgetMenu) {
     m_inputDispatcher.setFocus(target);
   }
   requestLayout();
 }
 
 void GreeterSurface::selectSession(std::size_t index) {
-  if (index >= m_sessions.size()) {
+  if (index >= m_model.sessions().size()) {
     return;
   }
-  m_selectedSession = index;
+  m_model.selectSession(m_viewId, index);
   refreshSelectionLabels();
-  savePreferences();
   m_sessionMenuOpen = false;
+  clearWidgetMenuTrigger();
   m_menuHighlight = -1;
   InputArea* sessionFocus = menuReturnFocusTarget();
   if (sessionFocus == nullptr) {
@@ -2332,18 +1499,17 @@ void GreeterSurface::selectSession(std::size_t index) {
   if (sessionFocus != nullptr) {
     m_inputDispatcher.setFocus(sessionFocus);
   }
-  notifyStateChanged();
   commitImmediateFrame(true);
 }
 
 void GreeterSurface::selectScheme(std::size_t index) {
-  if (index >= m_schemeNames.size()) {
+  if (index >= m_model.schemeNames().size()) {
     return;
   }
-  applyScheme(index);
+  m_model.selectScheme(m_viewId, index);
   refreshSelectionLabels();
-  savePreferences();
   m_schemeMenuOpen = false;
+  clearWidgetMenuTrigger();
   m_menuHighlight = -1;
   InputArea* schemeFocus = menuReturnFocusTarget();
   if (schemeFocus == nullptr) {
@@ -2352,68 +1518,73 @@ void GreeterSurface::selectScheme(std::size_t index) {
   if (schemeFocus != nullptr) {
     m_inputDispatcher.setFocus(schemeFocus);
   }
-  notifyStateChanged();
   commitImmediateFrame(true);
 }
 
 void GreeterSurface::runBackAction() {
-  if (!showsUserDropdown()) {
+  if (!m_auth.showUserPicker(m_viewId)) {
     return;
   }
-  if (m_onUserSelectionRequested && !m_onUserSelectionRequested()) {
-    return;
-  }
-  m_passwordVisible = false;
-  m_passwordField->setValue("");
-  m_password.clear();
-  updateStatus(m_authCancelRequested || m_sharedAuthBlocked ? kAuthCancelStatus : "", false);
   if (m_userSelectArea != nullptr) {
     m_inputDispatcher.setFocus(m_userSelectArea);
   }
-  notifyStateChanged();
   commitImmediateFrame(true);
 }
 
 bool GreeterSurface::menuOpen() const noexcept { return m_userMenuOpen || m_sessionMenuOpen || m_schemeMenuOpen; }
 
 void GreeterSurface::rebuildFocusRing() {
-  InputArea* previouslyFocused = InputArea::getFocused();
+  InputArea* previouslyFocused = m_inputDispatcher.focusedArea();
   m_focusRing.clear();
+  if (m_powerMenuOpen) {
+    for (Button* b : {m_suspendButton, m_rebootButton, m_shutdownButton, m_firmwareButton})
+      if (b && b->visible())
+        m_focusRing.push_back({b->inputArea(), [b] { b->inputArea()->dispatchKey(XKB_KEY_Return, 0, 0, true); }});
+    m_focusIndex = -1;
+    for (std::size_t i = 0; i < m_focusRing.size(); i++)
+      if (m_focusRing[i].area == previouslyFocused)
+        m_focusIndex = static_cast<std::ptrdiff_t>(i);
+    return;
+  }
 
-  if (m_passwordVisible) {
+  if (m_model.state().passwordVisible) {
     if (m_passwordField != nullptr && m_passwordField->inputArea() != nullptr) {
       m_focusRing.push_back({m_passwordField->inputArea(), {}});
     }
     if (m_loginButton != nullptr && m_loginButton->inputArea() != nullptr) {
       m_focusRing.push_back({m_loginButton->inputArea(), [this]() { tryAuthenticate(); }});
     }
-    if (m_backButton != nullptr && m_backButton->inputArea() != nullptr && showsUserDropdown()) {
-      m_focusRing.push_back({m_backButton->inputArea(), [this]() { runBackAction(); }});
-    }
   } else if (showsUserDropdown() && m_userSelectArea != nullptr) {
     m_focusRing.push_back({m_userSelectArea, [this]() {
-                             if (!m_passwordVisible && m_selectedUser < m_users.size()) {
-                               enterPasswordStep(m_selectedUser);
+                             if (!m_model.state().passwordVisible
+                                 && m_model.state().selectedUser < m_model.users().size()) {
+                               enterPasswordStep(m_model.state().selectedUser);
                              }
                            }});
   }
 
-  if (m_sessionSelectArea != nullptr) {
+  if (m_sessionSelectArea != nullptr && m_sessionSelectArea->visible()) {
     m_focusRing.push_back({m_sessionSelectArea, [this]() { toggleSessionMenu(); }});
   }
+  if (m_userSelectArea && m_userSelectArea->visible() && m_model.state().passwordVisible)
+    m_focusRing.push_back({m_userSelectArea, [this] { openUserMenu(); }});
+  if (m_powerMenuButton && m_powerMenuButton->visible())
+    m_focusRing.push_back({m_powerMenuButton->inputArea(), [this] { togglePowerMenu(); }});
   if (m_schemeSelectArea != nullptr && m_schemeSelectArea->visible()) {
     m_focusRing.push_back({m_schemeSelectArea, [this]() { toggleSchemeMenu(); }});
   }
 
   if (m_firmwareButton != nullptr && m_firmwareButton->inputArea() != nullptr && m_firmwareButton->visible()) {
-    m_focusRing.push_back({m_firmwareButton->inputArea(), []() { power::rebootToFirmwareSetup(); }});
+    m_focusRing.push_back({m_firmwareButton->inputArea(), [this]() { requestPowerAction(4); }});
   }
   if (m_rebootButton != nullptr && m_rebootButton->inputArea() != nullptr && m_rebootButton->visible()) {
-    m_focusRing.push_back({m_rebootButton->inputArea(), []() { power::reboot(); }});
+    m_focusRing.push_back({m_rebootButton->inputArea(), [this]() { requestPowerAction(2); }});
   }
   if (m_shutdownButton != nullptr && m_shutdownButton->inputArea() != nullptr && m_shutdownButton->visible()) {
-    m_focusRing.push_back({m_shutdownButton->inputArea(), []() { power::powerOff(); }});
+    m_focusRing.push_back({m_shutdownButton->inputArea(), [this]() { requestPowerAction(3); }});
   }
+
+  appendWidgetFocusTargets();
 
   // Keep focus on whatever was focused before the rebuild, if still present.
   m_focusIndex = -1;
@@ -2425,262 +1596,107 @@ void GreeterSurface::rebuildFocusRing() {
   }
 }
 
-float GreeterSurface::measureIconSelectorWidth(Glyph* icon, Glyph* chevron) const {
-  if (m_renderContext == nullptr) {
-    return Style::controlHeightSm();
-  }
-
-  auto& renderer = *m_renderContext;
-  float width = Style::spaceMd() * 2.0f + Style::spaceSm();
-  if (icon != nullptr) {
-    (void)icon->measure(renderer);
-    const auto iconMetrics = renderer.measureGlyph(icon->codepoint(), icon->fontSize());
-    width += iconMetrics.right - iconMetrics.left;
-  }
-  if (chevron != nullptr) {
-    width += Style::spaceSm();
-    (void)chevron->measure(renderer);
-    const auto chevronMetrics = renderer.measureGlyph(chevron->codepoint(), chevron->fontSize());
-    width += chevronMetrics.right - chevronMetrics.left;
-  }
-  return std::max(width, Style::controlHeightSm());
-}
-
-void GreeterSurface::layoutSelector(
-    Box* box, Glyph* icon, Glyph* chevron, InputArea* area, float x, float y, float w, float h
-) {
-  auto* renderer = m_renderContext;
-  if (renderer == nullptr || box == nullptr || chevron == nullptr || area == nullptr) {
-    return;
-  }
-
-  applySelectorBoxStyle(box, area);
-  box->setVisible(true);
-  box->setPosition(x, y);
-  box->setSize(w, h);
-  box->layout(*renderer);
-
-  if (icon != nullptr) {
-    icon->setVisible(true);
-    icon->setColor(colorForRole(ColorRole::OnSurfaceVariant));
-    (void)icon->measure(*renderer);
-    const auto iconMetrics = renderer->measureGlyph(icon->codepoint(), icon->fontSize());
-    const float iconY = y + std::round(h * 0.5f - (iconMetrics.top + iconMetrics.bottom) * 0.5f);
-    icon->setPosition(x + Style::spaceMd(), iconY);
-  }
-
-  chevron->setVisible(true);
-  chevron->setColor(colorForRole(ColorRole::OnSurfaceVariant));
-  (void)chevron->measure(*renderer);
-  const auto glyphMetrics = renderer->measureGlyph(chevron->codepoint(), chevron->fontSize());
-  const float glyphW = glyphMetrics.right - glyphMetrics.left;
-  const float glyphY = y + std::round(h * 0.5f - (glyphMetrics.top + glyphMetrics.bottom) * 0.5f);
-  chevron->setPosition(x + w - Style::spaceMd() - glyphW, glyphY);
-
-  area->setVisible(true);
-  area->setPosition(x, y);
-  area->setSize(w, h);
-}
-
-void GreeterSurface::applySelectorBoxStyle(Box* box, const InputArea* area) {
-  if (box == nullptr) {
-    return;
-  }
-  const bool menuOpen = (box == m_schemeSelectBox && m_schemeMenuOpen) || (box == m_userSelectBox && m_userMenuOpen);
-  const bool active = menuOpen || (area != nullptr && area->focused());
-  box->setStyle(
-      RoundedRectStyle{
-          .fill = active ? colorForRole(ColorRole::Surface) : colorForRole(ColorRole::SurfaceVariant),
-          .border = active ? colorForRole(ColorRole::Primary) : colorForRole(ColorRole::Outline),
-          .fillMode = FillMode::Solid,
-          .radius = Style::scaledRadiusLg(),
-          .softness = 1.0f,
-          .borderWidth = active ? std::max(Style::borderWidth(), Style::borderWidth() * 2.0f) : Style::borderWidth(),
-      }
-  );
-}
-
 void GreeterSurface::syncPanelUserChrome() {
-  if (m_userSelectBox == nullptr || m_userSelectArea == nullptr) {
+  if (!m_userSelectBox || !m_userSelectArea)
     return;
-  }
-
-  const InputArea* area = m_userSelectArea;
-  const bool active = m_userMenuOpen || area->focused();
-
+  const bool active = m_userMenuOpen || m_userSelectArea->focused();
   m_userSelectBox->setStyle(
-      RoundedRectStyle{
-          .fill = active ? colorForRole(ColorRole::Secondary) : colorForRole(ColorRole::Surface),
-          .border = active ? colorForRole(ColorRole::Primary) : colorForRole(ColorRole::Outline),
-          .fillMode = FillMode::Solid,
-          .radius = Style::scaledRadiusLg(),
-          .softness = 1.0f,
-          .borderWidth = active ? std::max(Style::borderWidth(), Style::borderWidth() * 2.0f) : Style::borderWidth(),
-      }
+      {.fill = colorForRole(ColorRole::Surface),
+       .border = colorForRole(active ? ColorRole::Primary : ColorRole::OutlineVariant),
+       .radius = 12 * Style::cornerRadiusScale(),
+       .borderWidth = active ? 2.0F : 1.0F,
+       .shadowExclusionRadius = {}}
   );
-
-  const Color labelColor = active ? colorForRole(ColorRole::OnSecondary) : colorForRole(ColorRole::OnSurface);
-  const Color iconColor = active ? colorForRole(ColorRole::OnSecondary) : colorForRole(ColorRole::OnSurfaceVariant);
-  if (m_userSelectLabel != nullptr) {
-    m_userSelectLabel->setColor(labelColor);
-  }
-  if (m_userSelectIcon != nullptr) {
-    m_userSelectIcon->setColor(iconColor);
-  }
-  if (m_userSelectGlyph != nullptr) {
-    m_userSelectGlyph->setColor(iconColor);
-  }
-  if (m_userMenuSearchField != nullptr) {
+  m_userSelectLabel->setColor(colorForRole(ColorRole::OnSurface));
+  m_userSelectGlyph->setColor(colorForRole(ColorRole::OnSurfaceVariant));
+  if (m_userSecondaryLabel)
+    m_userSecondaryLabel->setColor(colorForRole(ColorRole::OnSurfaceVariant));
+  if (m_userMenuSearchField)
     m_userMenuSearchField->setActiveChrome(m_userMenuOpen);
-  }
 }
-
 void GreeterSurface::layoutPanelUserSelector(float x, float y, float w, float h) {
-  auto* renderer = m_renderContext;
-  if (renderer == nullptr
-      || m_userSelectBox == nullptr
-      || m_userSelectLabel == nullptr
-      || m_userSelectGlyph == nullptr
-      || m_userSelectArea == nullptr) {
+  if (!m_renderer)
     return;
-  }
-
   syncPanelUserChrome();
+  m_userSelectBox->setZIndex(5);
   m_userSelectBox->setVisible(true);
   m_userSelectBox->setPosition(x, y);
   m_userSelectBox->setSize(w, h);
-  m_userSelectBox->layout(*renderer);
-
-  float textX = x + Style::spaceMd();
-  float chevronReserve = Style::spaceMd();
-  if (m_userSelectGlyph != nullptr) {
-    (void)m_userSelectGlyph->measure(*renderer);
-    const auto chevronMetrics = renderer->measureGlyph(m_userSelectGlyph->codepoint(), m_userSelectGlyph->fontSize());
-    chevronReserve += chevronMetrics.right - chevronMetrics.left;
+  m_userSelectBox->layout(*m_renderer);
+  m_userSelectLabel->setVisible(!m_userMenuOpen);
+  m_userSecondaryLabel->setVisible(!m_userMenuOpen);
+  m_userSelectArea->setVisible(!m_userMenuOpen);
+  m_userSelectArea->setPosition(x, y);
+  m_userSelectArea->setSize(w, h);
+  m_userMenuSearchField->setVisible(m_userMenuOpen);
+  if (m_userMenuOpen)
+    layoutUserMenuSearchField(x + 13, y, w - 48, h);
+  else {
+    m_userSelectLabel->setFontSize(16);
+    m_userSelectLabel->setFontWeight(FontWeight::Medium);
+    m_userSelectLabel->setMaxWidth(std::max(1.0F, w - 98));
+    m_userSelectLabel->measure(*m_renderer);
+    m_userSelectLabel->setPosition(x + 64, y + (h - m_userSelectLabel->height() - 18) / 2);
+    m_userSecondaryLabel->setFontSize(12);
+    m_userSecondaryLabel->setMaxWidth(std::max(1.0F, w - 98));
+    m_userSecondaryLabel->measure(*m_renderer);
+    m_userSecondaryLabel->setPosition(
+        x + 64, y + (h - m_userSelectLabel->height() - 18) / 2 + m_userSelectLabel->height() + 2
+    );
   }
-
-  if (m_userSelectIcon != nullptr) {
-    m_userSelectIcon->setVisible(true);
-    (void)m_userSelectIcon->measure(*renderer);
-    const auto iconMetrics = renderer->measureGlyph(m_userSelectIcon->codepoint(), m_userSelectIcon->fontSize());
-    const float iconW = iconMetrics.right - iconMetrics.left;
-    const float iconY = y + std::round(h * 0.5f - (iconMetrics.top + iconMetrics.bottom) * 0.5f);
-    m_userSelectIcon->setPosition(textX, iconY);
-    textX += iconW + Style::spaceSm();
-  }
-
-  const float fieldW = std::max(0.0f, w - (textX - x) - chevronReserve - Style::spaceSm());
-  const float openFieldX = x + Style::spaceMd();
-  const float openFieldW = std::max(0.0f, w - Style::spaceMd() - chevronReserve - Style::spaceSm());
-
-  if (m_userMenuOpen && m_userMenuSearchField != nullptr) {
-    if (m_userSelectIcon != nullptr) {
-      m_userSelectIcon->setVisible(false);
-    }
-    m_userSelectLabel->setVisible(false);
-    m_userSelectArea->setVisible(false);
-    m_userMenuSearchField->setVisible(true);
-    layoutUserMenuSearchField(openFieldX, y, openFieldW, h);
-  } else {
-    if (m_userMenuSearchField != nullptr) {
-      m_userMenuSearchField->setVisible(false);
-    }
-    m_userSelectLabel->setVisible(true);
-    m_userSelectLabel->setMaxWidth(fieldW);
-    m_userSelectLabel->measure(*renderer);
-    m_userSelectLabel->setPosition(textX, y + std::round((h - m_userSelectLabel->height()) * 0.5f));
-    m_userSelectArea->setVisible(true);
-    m_userSelectArea->setPosition(x, y);
-    m_userSelectArea->setSize(w, h);
-  }
-
   m_userSelectGlyph->setVisible(true);
-  (void)m_userSelectGlyph->measure(*renderer);
-  const auto glyphMetrics = renderer->measureGlyph(m_userSelectGlyph->codepoint(), m_userSelectGlyph->fontSize());
-  const float glyphW = glyphMetrics.right - glyphMetrics.left;
-  const float glyphY = y + std::round(h * 0.5f - (glyphMetrics.top + glyphMetrics.bottom) * 0.5f);
-  m_userSelectGlyph->setPosition(x + w - Style::spaceMd() - glyphW, glyphY);
+  m_userSelectGlyph->setGlyphSize(16);
+  m_userSelectGlyph->measure(*m_renderer);
+  m_userSelectGlyph->setPosition(x + w - 28, y + (h - m_userSelectGlyph->height()) / 2);
 }
-
 void GreeterSurface::syncPanelSessionChrome() {
-  if (m_sessionSelectBox == nullptr || m_sessionSelectArea == nullptr) {
+  if (!m_sessionSelectBox || !m_sessionSelectArea)
     return;
-  }
-
-  const InputArea* area = m_sessionSelectArea;
-  const bool active = m_sessionMenuOpen || area->focused();
-
+  const bool active = m_sessionMenuOpen || m_sessionSelectArea->focused();
   m_sessionSelectBox->setStyle(
-      RoundedRectStyle{
-          .fill = active ? colorForRole(ColorRole::Secondary) : colorForRole(ColorRole::Surface),
-          .border = active ? colorForRole(ColorRole::Primary) : colorForRole(ColorRole::Outline),
-          .fillMode = FillMode::Solid,
-          .radius = Style::scaledRadiusLg(),
-          .softness = 1.0f,
-          .borderWidth = active ? std::max(Style::borderWidth(), Style::borderWidth() * 2.0f) : Style::borderWidth(),
-      }
+      {.fill = clearColor(),
+       .border = colorForRole(ColorRole::Primary),
+       .radius = 10 * Style::cornerRadiusScale(),
+       .borderWidth = active ? 2.0F : 0.0F,
+       .shadowExclusionRadius = {}}
   );
-
-  const Color labelColor = active ? colorForRole(ColorRole::OnSecondary) : colorForRole(ColorRole::OnSurface);
-  const Color iconColor = active ? colorForRole(ColorRole::OnSecondary) : colorForRole(ColorRole::OnSurfaceVariant);
-  if (m_sessionSelectLabel != nullptr) {
-    m_sessionSelectLabel->setColor(labelColor);
-  }
-  if (m_sessionSelectIcon != nullptr) {
-    m_sessionSelectIcon->setColor(iconColor);
-  }
-  if (m_sessionSelectGlyph != nullptr) {
-    m_sessionSelectGlyph->setColor(iconColor);
-  }
+  m_sessionSelectLabel->setColor(colorForRole(ColorRole::OnSurface));
+  m_sessionSelectGlyph->setColor(colorForRole(ColorRole::OnSurfaceVariant));
 }
-
 void GreeterSurface::layoutPanelSessionSelector(float x, float y, float w, float h) {
-  auto* renderer = m_renderContext;
-  if (renderer == nullptr
-      || m_sessionSelectBox == nullptr
-      || m_sessionSelectLabel == nullptr
-      || m_sessionSelectGlyph == nullptr
-      || m_sessionSelectArea == nullptr) {
+  if (!m_renderer)
     return;
-  }
-
   syncPanelSessionChrome();
   m_sessionSelectBox->setVisible(true);
   m_sessionSelectBox->setPosition(x, y);
   m_sessionSelectBox->setSize(w, h);
-  m_sessionSelectBox->layout(*renderer);
-
-  float textX = x + Style::spaceMd();
-  float chevronReserve = Style::spaceMd();
-  if (m_sessionSelectGlyph != nullptr) {
-    (void)m_sessionSelectGlyph->measure(*renderer);
-    const auto chevronMetrics =
-        renderer->measureGlyph(m_sessionSelectGlyph->codepoint(), m_sessionSelectGlyph->fontSize());
-    chevronReserve += chevronMetrics.right - chevronMetrics.left;
-  }
-
-  if (m_sessionSelectIcon != nullptr) {
-    m_sessionSelectIcon->setVisible(true);
-    (void)m_sessionSelectIcon->measure(*renderer);
-    const auto iconMetrics = renderer->measureGlyph(m_sessionSelectIcon->codepoint(), m_sessionSelectIcon->fontSize());
-    const float iconW = iconMetrics.right - iconMetrics.left;
-    const float iconY = y + std::round(h * 0.5f - (iconMetrics.top + iconMetrics.bottom) * 0.5f);
-    m_sessionSelectIcon->setPosition(textX, iconY);
-    textX += iconW + Style::spaceSm();
-  }
-
-  m_sessionSelectLabel->setVisible(true);
-  m_sessionSelectLabel->setMaxWidth(std::max(0.0f, w - (textX - x) - chevronReserve - Style::spaceSm()));
-  m_sessionSelectLabel->measure(*renderer);
-  m_sessionSelectLabel->setPosition(textX, y + std::round((h - m_sessionSelectLabel->height()) * 0.5f));
-
+  m_sessionSelectBox->layout(*m_renderer);
+  m_panelDivider->setZIndex(6);
+  m_panelDivider->setVisible(true);
+  m_panelDivider->setPosition(x, y - 8);
+  m_panelDivider->setSize(w, 1);
+  m_panelDivider->setStyle(
+      {.fill = colorForRole(ColorRole::OutlineVariant, .6F), .radius = {}, .shadowExclusionRadius = {}}
+  );
+  m_sessionCaptionLabel->setVisible(true);
+  m_sessionCaptionLabel->setText("Session");
+  m_sessionCaptionLabel->setFontSize(13);
+  m_sessionCaptionLabel->setColor(colorForRole(ColorRole::OnSurfaceVariant));
+  m_sessionCaptionLabel->setMaxWidth(w * .3F);
+  m_sessionCaptionLabel->measure(*m_renderer);
+  const float padding = Style::spaceMd;
+  m_sessionCaptionLabel->setPosition(x + padding, y + (h - m_sessionCaptionLabel->height()) / 2);
   m_sessionSelectGlyph->setVisible(true);
-  (void)m_sessionSelectGlyph->measure(*renderer);
-  const auto glyphMetrics = renderer->measureGlyph(m_sessionSelectGlyph->codepoint(), m_sessionSelectGlyph->fontSize());
-  const float glyphW = glyphMetrics.right - glyphMetrics.left;
-  const float glyphY = y + std::round(h * 0.5f - (glyphMetrics.top + glyphMetrics.bottom) * 0.5f);
-  m_sessionSelectGlyph->setPosition(x + w - Style::spaceMd() - glyphW, glyphY);
-
+  m_sessionSelectGlyph->setGlyphSize(16);
+  m_sessionSelectGlyph->measure(*m_renderer);
+  m_sessionSelectGlyph->setPosition(x + w - padding - 16, y + (h - m_sessionSelectGlyph->height()) / 2);
+  m_sessionSelectLabel->setVisible(true);
+  m_sessionSelectLabel->setFontSize(13);
+  m_sessionSelectLabel->setMaxWidth(std::max(1.0F, w * .65F - 28 - 2 * padding));
+  m_sessionSelectLabel->measure(*m_renderer);
+  m_sessionSelectLabel->setPosition(
+      x + w - padding - 28 - m_sessionSelectLabel->width(), y + (h - m_sessionSelectLabel->height()) / 2
+  );
   m_sessionSelectArea->setVisible(true);
   m_sessionSelectArea->setPosition(x, y);
   m_sessionSelectArea->setSize(w, h);
@@ -2691,7 +1707,7 @@ std::ptrdiff_t GreeterSurface::defaultFocusIndex() const {
     return 0;
   }
 
-  if (m_passwordVisible && m_passwordField != nullptr && m_passwordField->inputArea() != nullptr) {
+  if (m_model.state().passwordVisible && m_passwordField != nullptr && m_passwordField->inputArea() != nullptr) {
     for (std::size_t i = 0; i < m_focusRing.size(); ++i) {
       if (m_focusRing[i].area == m_passwordField->inputArea()) {
         return static_cast<std::ptrdiff_t>(i);
@@ -2699,7 +1715,7 @@ std::ptrdiff_t GreeterSurface::defaultFocusIndex() const {
     }
   }
 
-  if (!m_passwordVisible && showsUserDropdown() && m_userSelectArea != nullptr) {
+  if (!m_model.state().passwordVisible && showsUserDropdown() && m_userSelectArea != nullptr) {
     for (std::size_t i = 0; i < m_focusRing.size(); ++i) {
       if (m_focusRing[i].area == m_userSelectArea) {
         return static_cast<std::ptrdiff_t>(i);
@@ -2711,7 +1727,7 @@ std::ptrdiff_t GreeterSurface::defaultFocusIndex() const {
 }
 
 void GreeterSurface::syncFocusIndexFromFocused() {
-  InputArea* focused = InputArea::getFocused();
+  InputArea* focused = m_inputDispatcher.focusedArea();
   if (focused == nullptr) {
     return;
   }
@@ -2721,212 +1737,6 @@ void GreeterSurface::syncFocusIndexFromFocused() {
       return;
     }
   }
-}
-
-void GreeterSurface::layoutPowerButtons(float ox, float oy, float sw, float sh) {
-  auto* renderer = m_renderContext;
-  if (renderer == nullptr) {
-    return;
-  }
-
-  // Handle hidden position
-  if (m_powerButtonsPosition == "hidden") {
-    m_shutdownButton->setVisible(false);
-    m_rebootButton->setVisible(false);
-    if (m_firmwareButton != nullptr) {
-      m_firmwareButton->setVisible(false);
-    }
-    return;
-  }
-
-  const float size = Style::controlHeight();
-  const float margin = Style::spaceLg();
-  const float gap = Style::spaceSm();
-
-  // Determine anchor position based on config
-  float y;
-  const bool sharesSchemeCorner =
-      m_schemeSelectorPosition != "hidden" && m_powerButtonsPosition == m_schemeSelectorPosition;
-  const float schemeOffset = sharesSchemeCorner ? Style::controlHeightSm() + gap : 0.0f;
-  if (m_powerButtonsPosition == "top-left" || m_powerButtonsPosition == "top-right") {
-    y = oy + margin + schemeOffset;
-  } else {
-    // Default: bottom-left or bottom-right
-    y = oy + sh - size - margin - schemeOffset;
-  }
-
-  const auto place = [&](Button* btn, float x) {
-    if (btn == nullptr) {
-      return;
-    }
-    btn->setVisible(true);
-    btn->setRadius(Style::scaledRadius(Style::controlHeightBase * 0.5f));
-    btn->setSize(size, size);
-    btn->setPosition(x, y);
-    btn->layout(*renderer);
-    if (Glyph* glyph = btn->glyph()) {
-      (void)glyph->measure(*renderer);
-      const auto metrics = renderer->measureGlyph(glyph->codepoint(), glyph->fontSize());
-      const float glyphW = metrics.right - metrics.left;
-      const float glyphH = metrics.bottom - metrics.top;
-      glyph->setPosition(
-          std::round(size * 0.5f - (metrics.left + metrics.right) * 0.5f),
-          std::round(size * 0.5f - (metrics.top + metrics.bottom) * 0.5f)
-      );
-      glyph->setSize(std::max(glyphW, 1.0f), std::max(glyphH, 1.0f));
-    }
-  };
-
-  // Determine horizontal placement: right-aligned (default) or left-aligned
-  if (m_powerButtonsPosition == "bottom-left" || m_powerButtonsPosition == "top-left") {
-    // Left-aligned: firmware → reboot → shutdown (left to right)
-    float x = ox + margin;
-    if (m_firmwareButton != nullptr) {
-      place(m_firmwareButton, x);
-      x += size + gap;
-    }
-    place(m_rebootButton, x);
-    x += size + gap;
-    place(m_shutdownButton, x);
-  } else {
-    // Right-aligned (default): shutdown → reboot → firmware (right to left)
-    float x = ox + sw - size - margin;
-    place(m_shutdownButton, x);
-    x -= size + gap;
-    place(m_rebootButton, x);
-    if (m_firmwareButton != nullptr) {
-      x -= size + gap;
-      place(m_firmwareButton, x);
-    }
-  }
-}
-
-void GreeterSurface::layoutClock(
-    const float ox, const float oy, const float sw, const float sh, const float panelX, const float panelY,
-    const float panelWidth, const float panelHeight
-) {
-  if (m_renderContext == nullptr || m_clockTimeLabel == nullptr || m_clockDateLabel == nullptr) {
-    return;
-  }
-  if (!m_clockEnabled || (m_clockTimeLabel->text().empty() && m_clockDateLabel->text().empty())) {
-    m_clockTimeLabel->setVisible(false);
-    m_clockDateLabel->setVisible(false);
-    return;
-  }
-
-  m_clockTimeLabel->setVisible(!m_clockTimeLabel->text().empty());
-  m_clockDateLabel->setVisible(!m_clockDateLabel->text().empty());
-  m_clockTimeLabel->setColor(colorForRole(ColorRole::OnSurface));
-  m_clockDateLabel->setColor(colorForRole(ColorRole::OnSurfaceVariant));
-
-  const float margin = Style::spaceLg();
-  const float lineGap = Style::spaceXs();
-  const float widthLimit = std::max(1.0f, std::min(panelWidth, sw - margin * 2.0f));
-  m_clockTimeLabel->setMaxWidth(widthLimit);
-  m_clockDateLabel->setMaxWidth(widthLimit);
-  if (m_clockTimeLabel->visible()) {
-    m_clockTimeLabel->measure(*m_renderContext);
-  }
-  if (m_clockDateLabel->visible()) {
-    m_clockDateLabel->measure(*m_renderContext);
-  }
-  const float blockWidth = std::max(
-      m_clockTimeLabel->visible() ? m_clockTimeLabel->width() : 0.0f,
-      m_clockDateLabel->visible() ? m_clockDateLabel->width() : 0.0f
-  );
-
-  const auto blockHeight = [this, lineGap]() {
-    const float timeHeight = m_clockTimeLabel->visible() ? m_clockTimeLabel->height() : 0.0f;
-    const float dateHeight = m_clockDateLabel->visible() ? m_clockDateLabel->height() : 0.0f;
-    return timeHeight + dateHeight + (m_clockTimeLabel->visible() && m_clockDateLabel->visible() ? lineGap : 0.0f);
-  };
-
-  float totalHeight = blockHeight();
-  float blockX = panelX + (panelWidth - blockWidth) * 0.5f;
-  float blockY = 0.0f;
-  if (m_clockPosition == "above-panel") {
-    float minimumY = oy + margin;
-    if (m_configErrorBanner != nullptr && m_configErrorBanner->visible()) {
-      minimumY = std::max(minimumY, m_configErrorBanner->y() + m_configErrorBanner->height() + Style::spaceSm());
-    }
-    blockY = panelY - totalHeight - Style::spaceXl();
-    if (blockY < minimumY && m_clockDateLabel->visible()) {
-      m_clockDateLabel->setVisible(false);
-      totalHeight = blockHeight();
-      blockY = panelY - totalHeight - Style::spaceXl();
-    }
-    if (blockY < minimumY) {
-      m_clockTimeLabel->setVisible(false);
-      m_clockDateLabel->setVisible(false);
-      return;
-    }
-  } else if (m_clockPosition == "top-center" || m_clockPosition == "bottom-center") {
-    const bool onBottom = m_clockPosition == "bottom-center";
-    blockX = ox + (sw - blockWidth) * 0.5f;
-    if (onBottom) {
-      const float logoTop =
-          m_bottomBrandLogo != nullptr && m_bottomBrandLogo->visible() ? m_bottomBrandLogo->y() : oy + sh - margin;
-      blockY = logoTop
-          - totalHeight
-          - (m_bottomBrandLogo != nullptr && m_bottomBrandLogo->visible() ? Style::spaceSm() : 0.0f);
-      const float maximumPanelY = panelY + panelHeight + Style::spaceXl();
-      if (blockY < maximumPanelY && m_clockDateLabel->visible()) {
-        m_clockDateLabel->setVisible(false);
-        totalHeight = blockHeight();
-        blockY = logoTop
-            - totalHeight
-            - (m_bottomBrandLogo != nullptr && m_bottomBrandLogo->visible() ? Style::spaceSm() : 0.0f);
-      }
-      if (blockY < maximumPanelY) {
-        m_clockTimeLabel->setVisible(false);
-        m_clockDateLabel->setVisible(false);
-        return;
-      }
-    } else {
-      blockY = oy + margin;
-      if (m_configErrorBanner != nullptr && m_configErrorBanner->visible()) {
-        blockY = m_configErrorBanner->y() + m_configErrorBanner->height() + Style::spaceSm();
-      }
-      const float panelLimit = panelY - Style::spaceXl();
-      if (blockY + totalHeight > panelLimit && m_clockDateLabel->visible()) {
-        m_clockDateLabel->setVisible(false);
-        totalHeight = blockHeight();
-      }
-      if (blockY + totalHeight > panelLimit) {
-        m_clockTimeLabel->setVisible(false);
-        m_clockDateLabel->setVisible(false);
-        return;
-      }
-    }
-  } else {
-    const bool onRight = m_clockPosition == "top-right" || m_clockPosition == "bottom-right";
-    const bool onBottom = m_clockPosition == "bottom-left" || m_clockPosition == "bottom-right";
-    float occupied = 0.0f;
-    if (m_schemeSelectorPosition != "hidden" && m_schemeSelectorPosition == m_clockPosition) {
-      occupied += Style::controlHeightSm() + Style::spaceSm();
-    }
-    if (m_powerButtonsPosition != "hidden" && m_powerButtonsPosition == m_clockPosition) {
-      occupied += Style::controlHeight() + Style::spaceSm();
-    }
-    blockX = onRight ? ox + sw - margin - blockWidth : ox + margin;
-    blockY = onBottom ? oy + sh - margin - occupied - totalHeight : oy + margin + occupied;
-    if (blockY < oy + margin || blockY + totalHeight > oy + sh - margin) {
-      m_clockTimeLabel->setVisible(false);
-      m_clockDateLabel->setVisible(false);
-      return;
-    }
-  }
-
-  float y = blockY;
-  const auto placeCentered = [blockX, blockWidth, &y](Label* label, const float followingGap) {
-    if (label == nullptr || !label->visible()) {
-      return;
-    }
-    label->setPosition(std::round(blockX + (blockWidth - label->width()) * 0.5f), std::round(y));
-    y += label->height() + followingGap;
-  };
-  placeCentered(m_clockTimeLabel, m_clockDateLabel->visible() ? lineGap : 0.0f);
-  placeCentered(m_clockDateLabel, 0.0f);
 }
 
 void GreeterSurface::setFocusIndex(std::ptrdiff_t index) {
@@ -2972,23 +1782,21 @@ void GreeterSurface::activateFocused() {
 }
 
 void GreeterSurface::applyMenuHighlight() {
+  if (auto* control = m_sessionMenuOpen ? m_sessionMenuControl : m_schemeMenuOpen ? m_schemeMenuControl : nullptr) {
+    const auto* scroll = activeMenuScroll();
+    const auto highlight = m_menuHighlight < 0 ? control->entryCount() : static_cast<std::size_t>(m_menuHighlight);
+    control->setHighlightedIndex(highlight >= scroll->offset ? highlight - scroll->offset : control->entryCount());
+    return;
+  }
   std::vector<Box*>* rows = nullptr;
   std::vector<Label*>* labels = nullptr;
   std::size_t selected = 0;
-  if (m_sessionMenuOpen) {
-    rows = &m_sessionMenuRows;
-    labels = &m_sessionMenuLabels;
-    selected = m_selectedSession;
-  } else if (m_schemeMenuOpen) {
-    rows = &m_schemeMenuRows;
-    labels = &m_schemeMenuLabels;
-    selected = m_selectedScheme;
-  } else if (m_userMenuOpen) {
+  if (m_userMenuOpen) {
     rows = &m_userMenuRows;
     labels = &m_userMenuLabels;
-    if (m_selectedUser < m_users.size()) {
+    if (m_model.state().selectedUser < m_model.users().size()) {
       for (std::size_t i = 0; i < m_userMenuFilteredIndices.size(); ++i) {
-        if (m_userMenuFilteredIndices[i] == m_selectedUser) {
+        if (m_userMenuFilteredIndices[i] == m_model.state().selectedUser) {
           selected = i;
           break;
         }
@@ -3003,8 +1811,8 @@ void GreeterSurface::applyMenuHighlight() {
 
   const std::ptrdiff_t count = static_cast<std::ptrdiff_t>(rows->size());
   const std::size_t totalCount = m_userMenuOpen ? m_userMenuFilteredIndices.size()
-      : m_sessionMenuOpen                       ? m_sessions.size()
-                                                : m_schemeNames.size();
+      : m_sessionMenuOpen                       ? m_model.sessions().size()
+                                                : m_model.schemeNames().size();
   if (m_userMenuOpen) {
     const std::size_t matchCount = m_userMenuFilteredIndices.size();
     if (matchCount == 0) {
@@ -3031,10 +1839,11 @@ void GreeterSurface::applyMenuHighlight() {
                                                                : 0)
         + index;
     const bool highlighted = filteredIndex == static_cast<std::size_t>(m_menuHighlight);
-    const bool isSelected = m_userMenuOpen ? (filteredIndex < m_userMenuFilteredIndices.size()
-                                              && m_userMenuFilteredIndices[filteredIndex] == m_selectedUser)
-                                           : (filteredIndex == selected);
-    const float borderWidth = Style::borderWidth();
+    const bool isSelected = m_userMenuOpen
+        ? (filteredIndex < m_userMenuFilteredIndices.size()
+           && m_userMenuFilteredIndices[filteredIndex] == m_model.state().selectedUser)
+        : (filteredIndex == selected);
+    const float borderWidth = Style::borderWidth;
     const float panelRadius = Style::scaledRadiusLg();
     const float rowCorner = m_userMenuOpen ? Style::scaledRadiusSm() : panelRadius - borderWidth;
     Radii rowRadius(0.0f);
@@ -3048,19 +1857,19 @@ void GreeterSurface::applyMenuHighlight() {
       rowRadius = Radii(0.0f, 0.0f, panelRadius - borderWidth, panelRadius - borderWidth);
     }
 
-    Color rowFill = highlighted ? colorForRole(ColorRole::Secondary) : colorForRole(ColorRole::SurfaceVariant);
+    Color rowFill = highlighted ? colorForRole(ColorRole::Secondary) : colorForRole(ColorRole::SurfaceContainer);
     Color labelColor = colorForRole(ColorRole::OnSurface);
     Color iconColor = colorForRole(ColorRole::OnSurfaceVariant);
     if (m_userMenuOpen) {
       if (highlighted) {
-        rowFill = colorForRole(ColorRole::Primary);
-        labelColor = colorForRole(ColorRole::OnPrimary);
-        iconColor = colorForRole(ColorRole::OnPrimary);
+        rowFill = colorForRole(ColorRole::Hover);
+        labelColor = colorForRole(ColorRole::OnHover);
+        iconColor = colorForRole(ColorRole::OnHover);
       } else if (isSelected) {
         rowFill = colorForRole(ColorRole::Primary, 0.16f);
         labelColor = colorForRole(ColorRole::Primary);
       } else {
-        rowFill = colorForRole(ColorRole::SurfaceVariant, 0.01f);
+        rowFill = colorForRole(ColorRole::SurfaceContainer, 0.01f);
       }
     } else if (highlighted) {
       labelColor = colorForRole(ColorRole::OnSecondary);
@@ -3069,11 +1878,7 @@ void GreeterSurface::applyMenuHighlight() {
     }
 
     row->setStyle(
-        RoundedRectStyle{
-            .fill = rowFill,
-            .fillMode = FillMode::Solid,
-            .radius = rowRadius,
-        }
+        RoundedRectStyle{.fill = rowFill, .fillMode = FillMode::Solid, .radius = rowRadius, .shadowExclusionRadius = {}}
     );
 
     if (labels != nullptr && index < labels->size()) {
@@ -3119,7 +1924,7 @@ void GreeterSurface::moveMenuHighlight(int delta) {
     return;
   }
   const std::ptrdiff_t count =
-      static_cast<std::ptrdiff_t>(m_sessionMenuOpen ? m_sessions.size() : m_schemeNames.size());
+      static_cast<std::ptrdiff_t>(m_sessionMenuOpen ? m_model.sessions().size() : m_model.schemeNames().size());
   if (m_menuHighlight < 0) {
     m_menuHighlight = 0;
   }
@@ -3145,7 +1950,7 @@ void GreeterSurface::ensureUserMenuHighlightVisible() {
   }
 
   const std::size_t matchCount = m_userMenuFilteredIndices.size();
-  const std::size_t visibleCount = std::min(matchCount, kUserDropdownMaxVisibleRows);
+  const std::size_t visibleCount = std::min(matchCount, m_userMenuVisibleRows);
   const std::size_t maxScroll = matchCount > visibleCount ? matchCount - visibleCount : 0;
 
   if (m_menuHighlight < 0) {
@@ -3166,7 +1971,7 @@ void GreeterSurface::scrollUserMenu(int delta) {
   }
 
   const std::size_t matchCount = m_userMenuFilteredIndices.size();
-  const std::size_t visibleCount = std::min(matchCount, kUserDropdownMaxVisibleRows);
+  const std::size_t visibleCount = std::min(matchCount, m_userMenuVisibleRows);
   const std::size_t maxScroll = matchCount > visibleCount ? matchCount - visibleCount : 0;
   if (maxScroll == 0) {
     return;
@@ -3195,7 +2000,7 @@ void GreeterSurface::scrollSelectorMenu(int delta) {
   if (scroll == nullptr || scroll->visibleCount == 0 || delta == 0) {
     return;
   }
-  const std::size_t count = m_sessionMenuOpen ? m_sessions.size() : m_schemeNames.size();
+  const std::size_t count = m_sessionMenuOpen ? m_model.sessions().size() : m_model.schemeNames().size();
   const std::ptrdiff_t maxOffset = static_cast<std::ptrdiff_t>(count - scroll->visibleCount);
   const std::size_t offset = static_cast<std::size_t>(
       std::clamp(static_cast<std::ptrdiff_t>(scroll->offset) + delta, std::ptrdiff_t{0}, maxOffset)
@@ -3234,7 +2039,16 @@ void GreeterSurface::activateMenuHighlight() {
 }
 
 bool GreeterSurface::handleNavigationKey(std::uint32_t sym, std::uint32_t utf32, std::uint32_t modifiers) {
-  if (m_authenticating && !KeySymbol::isEscape(sym)) {
+  if (m_powerMenuOpen) {
+    if (KeySymbol::isEscape(sym))
+      closePowerMenu();
+    else if (KeySymbol::isTab(sym) || KeySymbol::isUp(sym) || KeySymbol::isDown(sym))
+      moveFocus((modifiers & KeyMod::Shift) || KeySymbol::isUp(sym) ? -1 : 1);
+    else if (KeySymbol::isEnter(sym) || sym == XKB_KEY_space)
+      activateFocused();
+    return true;
+  }
+  if (m_auth.authInProgress(m_viewId) && !KeySymbol::isEscape(sym)) {
     return false;
   }
   const bool shift = (modifiers & KeyMod::Shift) != 0;
@@ -3242,9 +2056,11 @@ bool GreeterSurface::handleNavigationKey(std::uint32_t sym, std::uint32_t utf32,
 
   // F3 / F7 jump straight to the session / color-scheme menus from anywhere
   // (even from inside the password field or with another menu open).
-  if (KeySymbol::isF3(sym)) {
+  if ((sym == XKB_KEY_F3)) {
+    if (m_minimalLogin)
+      return true;
     if (m_sessionMenuOpen) {
-      closeMenusAndRestoreFocus();
+      closeMenusAndRestoreFocus(true);
     } else {
       if (m_sessionSelectArea != nullptr) {
         m_inputDispatcher.setFocus(m_sessionSelectArea);
@@ -3253,13 +2069,13 @@ bool GreeterSurface::handleNavigationKey(std::uint32_t sym, std::uint32_t utf32,
     }
     return true;
   }
-  if (KeySymbol::isF7(sym)) {
+  if ((sym == XKB_KEY_F7)) {
     // Don't respond if the scheme selector is hidden
-    if (m_schemeSelectorPosition == "hidden") {
+    if (!m_schemeSelectArea->visible()) {
       return true;
     }
     if (m_schemeMenuOpen) {
-      closeMenusAndRestoreFocus();
+      closeMenusAndRestoreFocus(true);
     } else {
       if (m_schemeSelectArea != nullptr) {
         m_inputDispatcher.setFocus(m_schemeSelectArea);
@@ -3273,7 +2089,7 @@ bool GreeterSurface::handleNavigationKey(std::uint32_t sym, std::uint32_t utf32,
   if (menuOpen()) {
     if (m_userMenuOpen) {
       InputArea* searchArea = m_userMenuSearchField != nullptr ? m_userMenuSearchField->inputArea() : nullptr;
-      const bool searchFocused = searchArea != nullptr && InputArea::getFocused() == searchArea;
+      const bool searchFocused = searchArea != nullptr && m_inputDispatcher.focusedArea() == searchArea;
 
       if (isTextEditKey(sym, utf32, modifiers) && searchArea != nullptr) {
         if (!searchFocused) {
@@ -3303,11 +2119,11 @@ bool GreeterSurface::handleNavigationKey(std::uint32_t sym, std::uint32_t utf32,
       return true;
     }
     if (KeySymbol::isEscape(sym)) {
-      closeMenusAndRestoreFocus();
+      closeMenusAndRestoreFocus(true);
       return true;
     }
     if (KeySymbol::isTab(sym)) {
-      closeMenusAndRestoreFocus();
+      closeMenusAndRestoreFocus(true);
       moveFocus(backward ? -1 : 1);
       return true;
     }
@@ -3322,7 +2138,7 @@ bool GreeterSurface::handleNavigationKey(std::uint32_t sym, std::uint32_t utf32,
 
   // Escape leaves the password step.
   if (KeySymbol::isEscape(sym)) {
-    if (m_passwordVisible) {
+    if (m_model.state().passwordVisible) {
       runBackAction();
       return true;
     }
@@ -3330,13 +2146,13 @@ bool GreeterSurface::handleNavigationKey(std::uint32_t sym, std::uint32_t utf32,
   }
 
   // Let the password field keep all of its editing/submit keys.
-  InputArea* focused = InputArea::getFocused();
+  InputArea* focused = m_inputDispatcher.focusedArea();
   if (m_passwordField != nullptr && focused == m_passwordField->inputArea()) {
     return false;
   }
 
   if (!menuOpen()
-      && !m_passwordVisible
+      && !m_model.state().passwordVisible
       && showsUserDropdown()
       && m_userSelectArea != nullptr
       && focused == m_userSelectArea) {
@@ -3357,7 +2173,7 @@ bool GreeterSurface::handleNavigationKey(std::uint32_t sym, std::uint32_t utf32,
     return true;
   }
   if (KeySymbol::isEnter(sym) || KeySymbol::isSpace(sym)) {
-    if (InputArea::getFocused() == nullptr && !m_focusRing.empty()) {
+    if (m_inputDispatcher.focusedArea() == nullptr && !m_focusRing.empty()) {
       setFocusIndex(defaultFocusIndex());
     }
     activateFocused();
@@ -3383,7 +2199,7 @@ void GreeterSurface::clearUserMenuRows() {
     (void)m_root.removeChild(icon);
   }
   for (auto* area : m_userMenuAreas) {
-    m_inputDispatcher.invalidatePointersFor(area);
+
     (void)m_root.removeChild(area);
   }
   for (auto* row : m_userMenuRows) {
@@ -3400,7 +2216,7 @@ void GreeterSurface::clearUserMenu() {
   m_userMenuSearchQuery.clear();
   m_userMenuScrollOffset = 0;
   if (m_userMenuSearchField != nullptr) {
-    m_inputDispatcher.invalidatePointersFor(m_userMenuSearchField);
+
     m_userMenuSearchField->setValue("");
     m_userMenuSearchField->setVisible(false);
   }
@@ -3412,21 +2228,9 @@ void GreeterSurface::clearSessionMenu() {
     (void)m_root.removeChild(m_sessionMenuPanel);
     m_sessionMenuPanel = nullptr;
   }
-  for (auto* label : m_sessionMenuLabels) {
-    (void)m_root.removeChild(label);
-  }
-  for (auto* area : m_sessionMenuAreas) {
-    m_inputDispatcher.invalidatePointersFor(area);
-    (void)m_root.removeChild(area);
-  }
-  for (auto* row : m_sessionMenuRows) {
-    (void)m_root.removeChild(row);
-  }
-  m_sessionMenuLabels.clear();
-  m_sessionMenuAreas.clear();
-  m_sessionMenuRows.clear();
+  m_sessionMenuControl = nullptr;
   if (!m_sessionMenuOpen && m_sessionMenuScroll.bar != nullptr) {
-    m_inputDispatcher.invalidatePointersFor(m_sessionMenuScroll.bar);
+
     (void)m_root.removeChild(m_sessionMenuScroll.bar);
     m_sessionMenuScroll = {};
   }
@@ -3437,21 +2241,9 @@ void GreeterSurface::clearSchemeMenu() {
     (void)m_root.removeChild(m_schemeMenuPanel);
     m_schemeMenuPanel = nullptr;
   }
-  for (auto* label : m_schemeMenuLabels) {
-    (void)m_root.removeChild(label);
-  }
-  for (auto* area : m_schemeMenuAreas) {
-    m_inputDispatcher.invalidatePointersFor(area);
-    (void)m_root.removeChild(area);
-  }
-  for (auto* row : m_schemeMenuRows) {
-    (void)m_root.removeChild(row);
-  }
-  m_schemeMenuLabels.clear();
-  m_schemeMenuAreas.clear();
-  m_schemeMenuRows.clear();
+  m_schemeMenuControl = nullptr;
   if (!m_schemeMenuOpen && m_schemeMenuScroll.bar != nullptr) {
-    m_inputDispatcher.invalidatePointersFor(m_schemeMenuScroll.bar);
+
     (void)m_root.removeChild(m_schemeMenuScroll.bar);
     m_schemeMenuScroll = {};
   }
@@ -3500,36 +2292,56 @@ void GreeterSurface::layoutUserMenuSearchField(float x, float y, float w, float 
   m_userMenuSearchField->setControlHeight(h);
   m_userMenuSearchField->setPosition(x, y);
   m_userMenuSearchField->setSize(w, h);
-  m_userMenuSearchField->layout(*m_renderContext);
+  m_userMenuSearchField->layout(*m_renderer);
 }
 
 void GreeterSurface::refreshUserMenuRows() {
-  if (!m_userMenuOpen || m_users.empty() || m_userSelectBox == nullptr || m_renderContext == nullptr) {
+  if (!m_userMenuOpen || m_model.users().empty() || m_userSelectBox == nullptr || m_renderContext == nullptr) {
     return;
   }
 
-  auto* renderer = m_renderContext;
-  m_userMenuFilteredIndices = filterUserIndices(m_users, m_userMenuSearchQuery);
+  auto* renderer = m_renderer;
+  m_userMenuFilteredIndices = filterUserIndices(m_model.users(), m_userMenuSearchQuery);
 
-  const float anchorX = m_userSelectBox->x();
-  const float anchorW = m_userSelectBox->width();
-  const float rowH = Style::controlHeight();
-  const float borderWidth = Style::borderWidth();
+  const auto anchor = popupAnchor(m_userSelectBox, greeter::WidgetAction::None);
+  const float anchorX = anchor.x;
+  const float anchorW = anchor.width;
+  const float rowH = GreeterMetrics::accountRowHeight;
+  const float borderWidth = Style::borderWidth;
   const float panelRadius = Style::scaledRadiusLg();
   const float rowRadius = Style::scaledRadiusSm();
-  const float rowIconReserve = Style::spaceMd() + Style::fontSizeBody() + kUserMenuRowIconGap;
+  const float rowIconReserve = Style::spaceMd + Style::fontSizeBody + kUserMenuRowIconGap;
 
   float contentW = anchorW;
   for (const std::size_t userIndex : m_userMenuFilteredIndices) {
-    const float textW = renderer->measureText(m_users[userIndex], Style::fontSizeBody()).width;
+    const float textW = renderer->measureText(m_model.users()[userIndex], Style::fontSizeBody).width;
     contentW = std::max(contentW, rowIconReserve + textW + 2.0f * kUserMenuPadding);
   }
   const float screenW = m_root.width();
-  const float maxW = std::max(anchorW, screenW - 2.0f * Style::spaceLg());
+  const float maxW = std::max(anchorW, screenW - 2.0f * Style::spaceLg);
   const float panelW = std::min(contentW, maxW);
-  const float panelX =
-      std::clamp(anchorX, Style::spaceLg(), std::max(Style::spaceLg(), screenW - Style::spaceLg() - panelW));
-  const float panelY = m_userSelectBox->y() + m_userSelectBox->height() + Style::spaceXs();
+  const float panelX = std::clamp(anchorX, Style::spaceLg, std::max(Style::spaceLg, screenW - Style::spaceLg - panelW));
+  const float minY = 12;
+  const float maxY = m_root.height() - 12;
+  const float below = maxY - (anchor.y + anchor.height + 10);
+  const float above = anchor.y - 10 - minY;
+  const float desiredH = 2 * (kUserMenuPadding + borderWidth)
+      + static_cast<float>(
+            std::min(kUserDropdownMaxVisibleRows, std::max(std::size_t{1}, m_userMenuFilteredIndices.size()))
+        ) * (rowH + kUserMenuRowGap);
+  const bool openAbove = desiredH > below && above > below;
+  const float space = std::max(0.0F, openAbove ? above : below);
+  m_userMenuVisibleRows = std::clamp(
+      static_cast<std::size_t>(std::max(
+          1.0F, std::floor((space - 2 * (kUserMenuPadding + borderWidth) + kUserMenuRowGap) / (rowH + kUserMenuRowGap))
+      )),
+      std::size_t{1}, kUserDropdownMaxVisibleRows
+  );
+  const float rows =
+      static_cast<float>(std::max(std::size_t{1}, std::min(m_userMenuFilteredIndices.size(), m_userMenuVisibleRows)));
+  const float estimatedH = 2 * (kUserMenuPadding + borderWidth) + rows * rowH + (rows - 1) * kUserMenuRowGap;
+  const float panelY =
+      greeter::placeGreeterPopup(anchor, panelW, estimatedH, screenW, m_root.height(), openAbove, false).y;
   const float innerX = panelX + borderWidth + kUserMenuPadding;
   const float innerW = panelW - 2.0f * borderWidth - 2.0f * kUserMenuPadding;
   const float listTop = panelY + borderWidth + kUserMenuPadding;
@@ -3550,18 +2362,19 @@ void GreeterSurface::refreshUserMenuRows() {
     m_userMenuPanel->setStyle(
         RoundedRectStyle{
             .fill = colorForRole(ColorRole::Surface),
-            .border = colorForRole(ColorRole::Outline),
+            .border = colorForRole(ColorRole::OutlineVariant),
             .fillMode = FillMode::Solid,
             .radius = panelRadius,
             .softness = 1.0f,
             .borderWidth = borderWidth,
+            .shadowExclusionRadius = {}
         }
     );
 
     auto empty = std::make_unique<Label>();
     m_userMenuEmptyLabel = empty.get();
     m_userMenuEmptyLabel->setText("No users found");
-    m_userMenuEmptyLabel->setFontSize(Style::fontSizeBody());
+    m_userMenuEmptyLabel->setFontSize(Style::fontSizeBody);
     m_userMenuEmptyLabel->setColor(colorForRole(ColorRole::OnSurfaceVariant));
     m_userMenuEmptyLabel->setZIndex(52);
     m_root.addChild(std::move(empty));
@@ -3575,9 +2388,9 @@ void GreeterSurface::refreshUserMenuRows() {
 
   if (m_menuHighlight < 0 || static_cast<std::size_t>(m_menuHighlight) >= matchCount) {
     m_menuHighlight = 0;
-    if (m_selectedUser < m_users.size()) {
+    if (m_model.state().selectedUser < m_model.users().size()) {
       for (std::size_t i = 0; i < matchCount; ++i) {
-        if (m_userMenuFilteredIndices[i] == m_selectedUser) {
+        if (m_userMenuFilteredIndices[i] == m_model.state().selectedUser) {
           m_menuHighlight = static_cast<std::ptrdiff_t>(i);
           break;
         }
@@ -3586,7 +2399,7 @@ void GreeterSurface::refreshUserMenuRows() {
   }
   ensureUserMenuHighlightVisible();
 
-  const std::size_t visibleCount = std::min(kUserDropdownMaxVisibleRows, matchCount - m_userMenuScrollOffset);
+  const std::size_t visibleCount = std::min(m_userMenuVisibleRows, matchCount - m_userMenuScrollOffset);
   const float listH = rowH * static_cast<float>(visibleCount)
       + kUserMenuRowGap * static_cast<float>(visibleCount > 0 ? visibleCount - 1 : 0);
   const float panelH = kUserMenuPadding + listH + kUserMenuPadding + 2.0f * borderWidth;
@@ -3601,11 +2414,12 @@ void GreeterSurface::refreshUserMenuRows() {
   m_userMenuPanel->setStyle(
       RoundedRectStyle{
           .fill = colorForRole(ColorRole::Surface),
-          .border = colorForRole(ColorRole::Outline),
+          .border = colorForRole(ColorRole::OutlineVariant),
           .fillMode = FillMode::Solid,
           .radius = panelRadius,
           .softness = 1.0f,
           .borderWidth = borderWidth,
+          .shadowExclusionRadius = {}
       }
   );
 
@@ -3623,9 +2437,10 @@ void GreeterSurface::refreshUserMenuRows() {
     rowPtr->setSize(rowW, rowH);
     rowPtr->setStyle(
         RoundedRectStyle{
-            .fill = colorForRole(ColorRole::SurfaceVariant, 0.01f),
+            .fill = colorForRole(ColorRole::SurfaceContainer, 0.01f),
             .fillMode = FillMode::Solid,
             .radius = rowRadius,
+            .shadowExclusionRadius = {}
         }
     );
     m_root.addChild(std::move(row));
@@ -3634,28 +2449,27 @@ void GreeterSurface::refreshUserMenuRows() {
     auto icon = std::make_unique<Glyph>();
     auto* iconPtr = icon.get();
     iconPtr->setGlyph("user");
-    iconPtr->setGlyphSize(Style::fontSizeBody());
+    iconPtr->setGlyphSize(Style::fontSizeBody);
     iconPtr->setColor(colorForRole(ColorRole::OnSurfaceVariant));
     iconPtr->setHitTestVisible(false);
     iconPtr->setZIndex(52);
     m_root.addChild(std::move(icon));
     (void)iconPtr->measure(*renderer);
-    const auto iconMetrics = renderer->measureGlyph(iconPtr->codepoint(), iconPtr->fontSize());
-    const float iconW = iconMetrics.right - iconMetrics.left;
-    const float iconY = rowY + std::round(rowH * 0.5f - (iconMetrics.top + iconMetrics.bottom) * 0.5f);
-    iconPtr->setPosition(innerX + Style::spaceSm(), iconY);
+    const float iconW = iconPtr->width();
+    const float iconY = rowY + std::round((rowH - iconPtr->height()) / 2);
+    iconPtr->setPosition(innerX + Style::spaceSm, iconY);
     m_userMenuRowIcons.push_back(iconPtr);
 
     auto label = std::make_unique<Label>();
     auto* labelPtr = label.get();
-    labelPtr->setText(m_users[userIndex]);
-    labelPtr->setFontSize(Style::fontSizeBody());
+    labelPtr->setText(m_model.users()[userIndex]);
+    labelPtr->setFontSize(Style::fontSizeBody);
     labelPtr->setColor(colorForRole(ColorRole::OnSurface));
     labelPtr->setZIndex(52);
     m_root.addChild(std::move(label));
     labelPtr->measure(*renderer);
     labelPtr->setPosition(
-        innerX + Style::spaceSm() + iconW + kUserMenuRowIconGap, rowY + std::round((rowH - labelPtr->height()) * 0.5f)
+        innerX + Style::spaceSm + iconW + kUserMenuRowIconGap, rowY + std::round((rowH - labelPtr->height()) * 0.5f)
     );
     m_userMenuLabels.push_back(labelPtr);
 
@@ -3684,7 +2498,7 @@ void GreeterSurface::refreshUserMenuRows() {
 }
 
 void GreeterSurface::rebuildUserMenu() {
-  if (!m_userMenuOpen || m_users.empty()) {
+  if (!m_userMenuOpen || m_model.users().empty()) {
     clearUserMenu();
     return;
   }
@@ -3693,191 +2507,169 @@ void GreeterSurface::rebuildUserMenu() {
 }
 
 void GreeterSurface::buildMenu(
-    const std::vector<std::string>& names, std::size_t selected, Box* anchor, bool upward, bool rightAlign, int zBase,
-    Box*& panelOut, std::vector<Box*>& rows, std::vector<Label*>& labels, std::vector<InputArea*>& areas,
-    MenuScroll& scroll, std::function<void(std::size_t)> onSelect
+    const std::vector<std::string>& names, std::size_t selected, const greeter::LayoutRect& anchor, bool appearance,
+    bool upward, bool rightAlign, int zBase, Box*& panelOut, ContextMenuControl*& controlOut, MenuScroll& scroll,
+    const std::function<void(std::size_t)>& onSelect
 ) {
   const std::size_t count = names.size();
-  if (anchor == nullptr || count == 0) {
+  if (!anchor.visible || count == 0)
     return;
+  const float headerH = appearance ? 38 : 0;
+  const float border = Style::borderWidth;
+  const float rowH = Style::controlHeightSm;
+  std::vector<ContextMenuControlEntry> entries;
+  entries.reserve(count);
+  for (std::size_t i = 0; i < count; ++i) {
+    ContextMenuControlEntry entry{.id = static_cast<std::int32_t>(i), .label = names[i]};
+    entry.checkmark = true;
+    entry.toggleState = i == selected ? 1 : 0;
+    if (appearance) {
+      const auto* builtin = noctalia::theme::findBuiltinPalette(names[i]);
+      const Palette* builtinPalette =
+          builtin ? &(isLightPalette() ? builtin->light.palette : builtin->dark.palette) : nullptr;
+      if (builtinPalette) {
+        entry.swatchPreview.surface = fixedColorSpec(builtinPalette->surface);
+        entry.swatchPreview.swatches = {
+            fixedColorSpec(builtinPalette->primary), fixedColorSpec(builtinPalette->secondary),
+            fixedColorSpec(builtinPalette->tertiary)
+        };
+      }
+    }
+    entries.push_back(std::move(entry));
   }
-
-  const float rowH = Style::controlHeightSm();
-  const float borderWidth = Style::borderWidth();
-  const float margin = Style::spaceLg();
-  const float screenX = m_outputViewportActive ? m_viewportX : 0.0f;
-  const float screenY = m_outputViewportActive ? m_viewportY : 0.0f;
-  const float screenW = m_outputViewportActive ? m_viewportWidth : m_root.width();
-  const float screenH = m_outputViewportActive ? m_viewportHeight : m_root.height();
-  const float top = screenY + margin;
-  const float bottom = screenY + screenH - margin;
-  const float above = std::max(0.0f, anchor->y() - Style::spaceXs() - top);
-  const float below = std::max(0.0f, bottom - anchor->y() - anchor->height() - Style::spaceXs());
-  const float desiredH = rowH * static_cast<float>(std::min(count, kSelectorMenuMaxVisibleRows)) + 2.0f * borderWidth;
-  if (desiredH > (upward ? above : below) && (upward ? below : above) > (upward ? above : below)) {
+  const float above = std::max(0.0F, anchor.y - 10 - 12);
+  const float below = std::max(0.0F, m_root.height() - 12 - anchor.y - anchor.height - 10);
+  const float paddingH = ContextMenuControl::preferredHeight({}, 1);
+  const float wantedH =
+      headerH + ContextMenuControl::preferredHeight(entries, kSelectorMenuMaxVisibleRows) + 2 * border;
+  if (wantedH > (upward ? above : below) && (upward ? below : above) > (upward ? above : below))
     upward = !upward;
-  }
   const float availableH = upward ? above : below;
-  const std::size_t availableRows =
-      static_cast<std::size_t>(std::max(1.0f, std::floor((availableH - 2.0f * borderWidth) / rowH)));
+  const auto availableRows =
+      static_cast<std::size_t>(std::max(1.0F, std::floor((availableH - headerH - paddingH - 2 * border) / rowH)));
   scroll.visibleCount = std::min({count, kSelectorMenuMaxVisibleRows, availableRows});
-  const std::size_t maxOffset = count - scroll.visibleCount;
+  const auto maxOffset = count - scroll.visibleCount;
   if (m_menuHighlight < 0) {
     m_menuHighlight = static_cast<std::ptrdiff_t>(std::min(selected, count - 1));
-    const std::size_t highlight = static_cast<std::size_t>(m_menuHighlight);
+    const auto highlight = static_cast<std::size_t>(m_menuHighlight);
     scroll.offset = highlight >= scroll.visibleCount ? highlight + 1 - scroll.visibleCount : 0;
   }
   scroll.offset = std::min(scroll.offset, maxOffset);
-
-  const float gutter = maxOffset > 0 ? (Style::scrollbarWidth + Style::scrollbarGap) * Style::uiScale() : 0.0f;
-  float contentW = anchor->width();
-  for (const auto& name : names) {
-    const float textW = m_renderContext->measureText(name, Style::fontSizeBody()).width;
-    contentW = std::max(contentW, textW + 2.0f * Style::spaceMd() + gutter + 2.0f * borderWidth);
-  }
-  const float w = std::min(contentW, std::max(1.0f, screenW - 2.0f * margin));
-  const float minX = screenX + margin;
-  const float maxX = std::max(minX, screenX + screenW - margin - w);
-  const float x = std::clamp(rightAlign ? anchor->x() + anchor->width() - w : anchor->x(), minX, maxX);
-  const float listH = rowH * static_cast<float>(scroll.visibleCount);
-  const float panelH = listH + 2.0f * borderWidth;
-  const float y = std::clamp(
-      upward ? anchor->y() - panelH - Style::spaceXs() : anchor->y() + anchor->height() + Style::spaceXs(), top,
-      std::max(top, bottom - panelH)
+  const float gutter = maxOffset > 0 ? GreeterMetrics::scrollbarWidth + Style::scrollbarGap : 0;
+  const float menuW = std::max(
+      anchor.width, std::max(240.0F, ContextMenuControl::preferredWidth(*m_renderer, entries)) + gutter + 2 * border
   );
-
+  const float listH = rowH * static_cast<float>(scroll.visibleCount) + paddingH;
+  const auto bounds = greeter::placeGreeterPopup(
+      anchor, menuW, headerH + listH + 2 * border, m_root.width(), m_root.height(), upward, rightAlign
+  );
   auto panel = std::make_unique<Box>();
   panelOut = panel.get();
-  panelOut->setZIndex(zBase);
-  panelOut->setHitTestVisible(false);
-  m_root.addChild(std::move(panel));
-  panelOut->setPosition(x, y);
-  panelOut->setSize(w, panelH);
-  panelOut->setStyle(
-      RoundedRectStyle{
-          .fill = colorForRole(ColorRole::SurfaceVariant),
-          .border = colorForRole(ColorRole::Outline),
-          .fillMode = FillMode::Solid,
-          .radius = Style::scaledRadiusLg(),
-          .softness = 1.0f,
-          .borderWidth = borderWidth,
-      }
-  );
-
-  const float panelRadius = Style::scaledRadiusLg();
-  for (std::size_t visibleIndex = 0; visibleIndex < scroll.visibleCount; ++visibleIndex) {
-    const std::size_t i = scroll.offset + visibleIndex;
-    const float rowX = x + borderWidth;
-    const float rowY = y + borderWidth + rowH * static_cast<float>(visibleIndex);
-    const float rowW = w - 2.0f * borderWidth - gutter;
-
-    auto row = std::make_unique<Box>();
-    auto* rowPtr = row.get();
-    rowPtr->setZIndex(zBase + 1);
-    rowPtr->setPosition(rowX, rowY);
-    rowPtr->setSize(rowW, rowH);
-
-    Radii rowRadius(0.0f);
-    if (scroll.visibleCount == 1) {
-      rowRadius = Radii(panelRadius - borderWidth);
-    } else if (visibleIndex == 0) {
-      rowRadius = Radii(panelRadius - borderWidth, panelRadius - borderWidth, 0.0f, 0.0f);
-    } else if (visibleIndex == scroll.visibleCount - 1) {
-      rowRadius = Radii(0.0f, 0.0f, panelRadius - borderWidth, panelRadius - borderWidth);
-    }
-    rowPtr->setStyle(
-        RoundedRectStyle{
-            .fill = colorForRole(ColorRole::SurfaceVariant),
-            .fillMode = FillMode::Solid,
-            .radius = rowRadius,
-        }
+  panel->setZIndex(zBase);
+  // This host contains the shared menu's interactive row subtree.
+  panel->setHitTestVisible(true);
+  panel->setPosition(bounds.x, bounds.y);
+  panel->setSize(bounds.width, bounds.height);
+  panel->setCardStyle(1, 1, Style::popupBordersEnabled());
+  panel->setStyleRadius(Style::radiusLg, 1);
+  if (Style::popupShadowsEnabled())
+    popup_chrome::addShadow(
+        *panel, {.contentWidth = bounds.width, .contentHeight = bounds.height}, ShadowStyle{.alpha = 0.35F},
+        Style::scaledRadiusLg()
     );
-    m_root.addChild(std::move(row));
-    rows.push_back(rowPtr);
-
-    auto label = std::make_unique<Label>();
-    auto* labelPtr = label.get();
-    labelPtr->setText(names[i]);
-    labelPtr->setFontSize(Style::fontSizeBody());
-    labelPtr->setColor(colorForRole(ColorRole::OnSurface));
-    labelPtr->setMaxLines(1);
-    labelPtr->setMaxWidth(std::max(1.0f, rowW - 2.0f * Style::spaceMd()));
-    labelPtr->setZIndex(zBase + 2);
-    m_root.addChild(std::move(label));
-    labelPtr->measure(*m_renderContext);
-    labelPtr->setPosition(rowX + Style::spaceMd(), rowY + std::round((rowH - labelPtr->height()) * 0.5f));
-    labels.push_back(labelPtr);
-
-    auto area = std::make_unique<InputArea>();
-    auto* areaPtr = area.get();
-    areaPtr->setFocusable(true);
-    areaPtr->setZIndex(zBase + 3);
-    areaPtr->setOnEnter([this, i](const InputArea::PointerData&) {
-      m_menuHighlight = static_cast<std::ptrdiff_t>(i);
-      applyMenuHighlight();
-      requestRedraw();
-    });
-    areaPtr->setOnClick([onSelect, i](const InputArea::PointerData& data) {
-      if (data.button == BTN_LEFT) {
-        onSelect(i);
-      }
-    });
-    m_root.addChild(std::move(area));
-    areaPtr->setPosition(rowX, rowY);
-    areaPtr->setSize(rowW, rowH);
-    areas.push_back(areaPtr);
+  if (headerH > 0) {
+    auto title = std::make_unique<Label>();
+    title->setText("Appearance");
+    title->setFontSize(14);
+    title->setFontWeight(FontWeight::Medium);
+    title->setColor(colorForRole(ColorRole::OnSurface));
+    title->setMaxWidth(bounds.width - 32);
+    title->measure(*m_renderer);
+    title->setPosition(16, 12);
+    panel->addChild(std::move(title));
   }
-
-  if (maxOffset > 0 && scroll.bar == nullptr) {
+  auto control = std::make_unique<ContextMenuControl>();
+  controlOut = control.get();
+  control->setEntries(
+      std::vector<ContextMenuControlEntry>(
+          entries.begin() + static_cast<std::ptrdiff_t>(scroll.offset),
+          entries.begin() + static_cast<std::ptrdiff_t>(scroll.offset + scroll.visibleCount)
+      )
+  );
+  control->setMenuWidth(bounds.width - 2 * border - gutter);
+  control->setMaxVisible(scroll.visibleCount);
+  control->setPosition(border, headerH + border);
+  control->setOnActivate([this, onSelect](const ContextMenuControlEntry& entry) {
+    // Selection can destroy this control. Run it after shared pointer dispatch
+    // has returned, while the surface still defers its layout requests.
+    m_pendingMenuActivation = [onSelect, id = entry.id]() { onSelect(static_cast<std::size_t>(id)); };
+  });
+  auto* rawControl = control.get();
+  control->setRedrawCallback([this, rawControl, &scroll] {
+    const auto index = rawControl->highlightedIndex();
+    if (index < rawControl->entryCount())
+      m_menuHighlight = static_cast<std::ptrdiff_t>(scroll.offset + index);
+    requestRedraw();
+  });
+  control->layout(*m_renderer);
+  panel->addChild(std::move(control));
+  m_root.addChild(std::move(panel));
+  if (maxOffset > 0 && !scroll.bar) {
     auto bar = std::make_unique<Scrollbar>();
     scroll.bar = bar.get();
     scroll.bar->setZIndex(zBase + 4);
     m_root.addChild(std::move(bar));
   }
-  if (scroll.bar != nullptr) {
-    scroll.bar->setContentScale(Style::uiScale());
-    scroll.bar->setTrackInset(std::min(panelRadius, listH * 0.25f));
-    scroll.bar->setPosition(x + w - borderWidth - Style::scrollbarWidth * Style::uiScale(), y + borderWidth);
-    scroll.bar->setSize(Style::scrollbarWidth * Style::uiScale(), listH);
+  if (scroll.bar) {
+    scroll.bar->setTrackInset(6);
+    scroll.bar->setPosition(
+        bounds.x + bounds.width - border - GreeterMetrics::scrollbarWidth, bounds.y + headerH + border + paddingH / 2
+    );
+    scroll.bar->setSize(GreeterMetrics::scrollbarWidth, rowH * static_cast<float>(scroll.visibleCount));
     scroll.bar->setOnScrollChanged([this, &scroll, rowH, maxOffset](float offset) {
-      const std::size_t rowOffset = std::min(maxOffset, static_cast<std::size_t>(std::round(offset / rowH)));
+      const auto rowOffset = std::min(maxOffset, static_cast<std::size_t>(std::round(offset / rowH)));
       if (rowOffset != scroll.offset) {
         scroll.offset = rowOffset;
         requestLayout();
       }
     });
-    scroll.bar->update(listH, rowH * static_cast<float>(count), rowH * static_cast<float>(scroll.offset));
+    scroll.bar->update(
+        rowH * static_cast<float>(scroll.visibleCount), rowH * static_cast<float>(count),
+        rowH * static_cast<float>(scroll.offset)
+    );
   }
 }
 
 void GreeterSurface::rebuildSessionMenu() {
   clearSessionMenu();
-  if (!m_sessionMenuOpen || m_sessions.empty()) {
+  if (!m_sessionMenuOpen || m_model.sessions().empty()) {
     return;
   }
   std::vector<std::string> names;
-  names.reserve(m_sessions.size());
-  for (const auto& session : m_sessions) {
+  names.reserve(m_model.sessions().size());
+  for (const auto& session : m_model.sessions()) {
     names.push_back(session.name);
   }
   buildMenu(
-      names, m_selectedSession, m_sessionSelectBox, /*upward=*/false,
-      /*rightAlign=*/false, /*zBase=*/50, m_sessionMenuPanel, m_sessionMenuRows, m_sessionMenuLabels,
-      m_sessionMenuAreas, m_sessionMenuScroll, [this](std::size_t i) { selectSession(i); }
+      names, m_model.state().selectedSession, popupAnchor(m_sessionSelectBox, greeter::WidgetAction::Sessions),
+      /*appearance=*/false, /*upward=*/false,
+      /*rightAlign=*/false, /*zBase=*/50, m_sessionMenuPanel, m_sessionMenuControl, m_sessionMenuScroll,
+      [this](std::size_t i) { selectSession(i); }
   );
 }
 
 void GreeterSurface::rebuildSchemeMenu() {
   clearSchemeMenu();
-  if (!m_schemeMenuOpen || m_schemeNames.empty()) {
+  if (!m_schemeMenuOpen || m_model.schemeNames().empty()) {
     return;
   }
   // Open upward when selector is at the bottom, downward otherwise
-  const bool upward = m_schemeSelectorPosition == "bottom-left" || m_schemeSelectorPosition == "bottom-right";
+  const auto anchor = popupAnchor(m_schemeSelectButton, greeter::WidgetAction::Appearance);
+  const bool upward = anchor.y > m_root.height() / 2;
   buildMenu(
-      m_schemeNames, m_selectedScheme, m_schemeSelectBox,
-      /*upward=*/upward,
-      /*rightAlign=*/true, /*zBase=*/60, m_schemeMenuPanel, m_schemeMenuRows, m_schemeMenuLabels, m_schemeMenuAreas,
-      m_schemeMenuScroll, [this](std::size_t i) { selectScheme(i); }
+      m_model.schemeNames(), m_model.state().selectedScheme, anchor,
+      /*appearance=*/true, /*upward=*/upward,
+      /*rightAlign=*/true, /*zBase=*/60, m_schemeMenuPanel, m_schemeMenuControl, m_schemeMenuScroll,
+      [this](std::size_t i) { selectScheme(i); }
   );
 }

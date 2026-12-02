@@ -1,7 +1,8 @@
-#include "core/log.h"
+#include "core/application_identity.h"
 #include "greeter/appearance_sync.h"
 #include "greeter/greetd_user.h"
 #include "greeter/greeter_preferences.h"
+#include "greeter/logging.h"
 #include "tools/secure_appearance_sync.h"
 
 #include <cstdlib>
@@ -14,6 +15,7 @@ namespace {
 
   constexpr Logger kLog("apply-appearance");
   constexpr std::string_view kSecureSyncCapability = "secure-sync-v1";
+  constexpr std::string_view kCustomizationCapability = "greeter-customization-sync-v1";
 
   void printUsage(const char* programName) {
     std::cerr
@@ -25,7 +27,7 @@ namespace {
         << " --sync <staging-directory>\n"
         << "       "
         << programName
-        << " --supports secure-sync-v1\n"
+        << " --supports secure-sync-v1|greeter-customization-sync-v1\n"
         << "       "
         << programName
         << " --setup-system\n"
@@ -53,8 +55,12 @@ namespace {
 } // namespace
 
 int main(int argc, char* argv[]) {
-  if (argc == 3 && std::string_view(argv[1]) == "--supports" && std::string_view(argv[2]) == kSecureSyncCapability) {
-    std::cout << kSecureSyncCapability << '\n';
+  setApplicationIdentity({.name = "noctalia-greeter", .envPrefix = "NOCTALIA_GREETER"});
+  if (argc == 3
+      && std::string_view(argv[1]) == "--supports"
+      && (std::string_view(argv[2]) == kSecureSyncCapability
+          || std::string_view(argv[2]) == kCustomizationCapability)) {
+    std::cout << argv[2] << '\n';
     return 0;
   }
 

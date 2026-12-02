@@ -3,14 +3,16 @@
 #include "core/log.h"
 #include "greeter/appearance_sync.h"
 #include "greeter/greeter_config_store.h"
+#include "greeter/widgets/widget_config.h"
 
+#include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
-#include <fstream>
 #include <ranges>
 #include <sstream>
 #include <string_view>
@@ -52,7 +54,9 @@ namespace {
         || key == "keyboard"
         || key == "auth"
         || key == "idle"
-        || key == "clock";
+        || key == "clock"
+        || key == "layout"
+        || key == "widgets";
   }
 
   [[nodiscard]] bool isKnownSessionKey(std::string_view key) {
@@ -207,12 +211,141 @@ namespace {
     kLog.warn("{}: unrecognized key '{}.{}' (ignored)", path.string(), section, key);
   }
 
+  void layoutDiagnostic(const std::filesystem::path& path, const toml::node& node, std::string message) {
+    if (std::ranges::none_of(g_diagnostics, [&](const auto& d) { return d.path == path && d.message == message; })) {
+      g_diagnostics.push_back({path, node.source().begin.line, node.source().begin.column, std::move(message)});
+      kLog.warn("{}: {}", path.string(), g_diagnostics.back().message);
+    }
+  }
+  void widgetDiagnostics(
+      const std::filesystem::path& path, const toml::table& root, const std::vector<greeter::WidgetModelIssue>& issues
+  ) {
+    for (const auto& issue : issues) {
+      const auto* node = root.at_path(issue.path).node();
+      if (node == nullptr)
+        node = root.get("widgets");
+      layoutDiagnostic(path, node != nullptr ? *node : root, issue.path + ": " + issue.message);
+    }
+  }
+
+  bool hasDiagnostics(const std::filesystem::path& path) {
+    return std::ranges::any_of(g_diagnostics, [&](const auto& diagnostic) { return diagnostic.path == path; });
+  }
+
+  greeter::GreeterLayoutConfig
+  parseLayout(const toml::table& table, const std::filesystem::path& path, bool scoped = false) {
+    greeter::GreeterLayoutConfig result;
+    for (const auto& [key, node] : table) {
+      if (key.str() == "outputs") {
+        const auto* outputs = node.as_table();
+        if (scoped || !outputs || outputs->size() > 32) {
+          layoutDiagnostic(path, node, "layout.outputs must contain at most 32 non-nested output layouts");
+          continue;
+        }
+        for (const auto& [name, value] : *outputs) {
+          if (name.str().empty() || name.str().size() > 512 || !value.is_table()) {
+            layoutDiagnostic(path, value, "invalid layout output selector or table");
+            continue;
+          }
+          result.outputs.emplace(name.str(), parseLayout(*value.as_table(), path, true));
+        }
+        continue;
+      }
+      if (key.str() == "login_mode") {
+        const auto value = node.value<std::string>();
+        if (value && *value == "full")
+          result.loginPresentation = greeter::LoginPresentation::Full;
+        else if (value && *value == "minimal")
+          result.loginPresentation = greeter::LoginPresentation::Minimal;
+        else if (value && *value == "auto")
+          result.loginPresentation = greeter::LoginPresentation::Auto;
+        else
+          layoutDiagnostic(path, node, "layout.login_mode must be auto, full, or minimal");
+        continue;
+      }
+      const auto id = std::ranges::find(greeter::kGreeterComponentIds, key.str());
+      if (id == greeter::kGreeterComponentIds.end() || !node.is_table()) {
+        layoutDiagnostic(path, node, "unknown or invalid layout component: " + std::string(key.str()));
+        continue;
+      }
+      const auto index = static_cast<unsigned>(id - greeter::kGreeterComponentIds.begin());
+      auto& placement = result.components[index];
+      for (const auto& [field, value] : *node.as_table()) {
+        const auto name = field.str();
+        const auto invalid = [&] {
+          layoutDiagnostic(path, value, "invalid layout." + std::string(key.str()) + "." + std::string(name));
+        };
+        if (name == "visible") {
+          if (const auto visible = value.value<bool>(); visible && (index != 0 || *visible))
+            placement.visible = *visible;
+          else
+            invalid();
+        } else if (name == "anchor") {
+          if (const auto anchor = value.value<std::string>(); anchor && greeter::validLayoutAnchor(*anchor))
+            placement.anchor = *anchor;
+          else
+            invalid();
+        } else if (name == "output") {
+          if (const auto output = value.value<std::string>();
+              index != 0 && output && !output->empty() && output->size() <= 512)
+            placement.output = *output;
+          else
+            invalid();
+        } else if (name == "x" || name == "y" || name == "width") {
+          const auto number = value.value<double>();
+          if (!number
+              || !std::isfinite(*number)
+              || (name == "width" ? (*number < 32 || *number > 1600) : std::abs(*number) > 8192)) {
+            invalid();
+            continue;
+          }
+          auto& target = name == "x" ? placement.x : name == "y" ? placement.y : placement.width;
+          target = static_cast<float>(*number);
+        } else if (name == "flip_x" || name == "flip_y") {
+          if (const auto flag = value.value_exact<bool>())
+            (name == "flip_x" ? placement.flipX : placement.flipY) = flag;
+          else
+            invalid();
+        } else if (name == "rotation" || name == "scale") {
+          const auto number = value.is_number() ? value.value<double>() : std::nullopt;
+          if (!number || !std::isfinite(*number) || (name == "scale" && (*number < 0.5 || *number > 4)))
+            invalid();
+          else if (name == "rotation")
+            placement.rotation = greeter::normalizeWidgetRotation(*number);
+          else
+            placement.scale = number;
+        } else
+          invalid();
+      }
+    }
+    return result;
+  }
+
   [[nodiscard]] greeter::config::GreeterConfigFile
   parseConfig(const toml::table& root, const std::filesystem::path& path) {
     greeter::config::GreeterConfigFile config;
+    if (auto widgets = greeter::readWidgetCollection(root))
+      config.widgets = std::move(*widgets);
+    else {
+      config.widgetsValid = false;
+      widgetDiagnostics(path, root, widgets.error());
+    }
 
     for (const auto& [key, node] : root) {
       const auto keyView = key.str();
+      if (keyView == "widgets")
+        continue;
+      if (keyView == "layout") {
+        if (const auto* table = node.as_table()) {
+          const auto diagnosticsBefore = g_diagnostics.size();
+          config.layout = parseLayout(*table, path);
+          config.layoutValid = g_diagnostics.size() == diagnosticsBefore;
+        } else {
+          layoutDiagnostic(path, node, "layout must be a table");
+          config.layoutValid = false;
+        }
+        continue;
+      }
       if (!node.is_table()) {
         if (!isKnownTopLevelKey(keyView)) {
           warnUnknownTopLevelKey(path, keyView);
@@ -557,8 +690,52 @@ namespace {
     return table;
   }
 
+  [[nodiscard]] toml::table buildLayoutTable(const greeter::GreeterLayoutConfig& config) {
+    toml::table layout;
+    if (config.loginPresentation) {
+      constexpr std::array modes{"auto", "full", "minimal"};
+      const auto index = static_cast<std::size_t>(*config.loginPresentation);
+      layout.insert("login_mode", index < modes.size() ? modes[index] : "");
+    }
+    for (unsigned i = 0; i < greeter::kGreeterComponentIds.size(); i++) {
+      const auto& p = config.components[i];
+      toml::table component;
+      if (p.visible)
+        component.insert("visible", *p.visible);
+      if (p.anchor)
+        component.insert("anchor", *p.anchor);
+      if (p.output)
+        component.insert("output", *p.output);
+      if (p.x)
+        component.insert("x", static_cast<double>(*p.x));
+      if (p.y)
+        component.insert("y", static_cast<double>(*p.y));
+      if (p.width)
+        component.insert("width", static_cast<double>(*p.width));
+      if (p.rotation)
+        component.insert("rotation", greeter::normalizeWidgetRotation(*p.rotation).value_or(*p.rotation));
+      if (p.scale)
+        component.insert("scale", *p.scale);
+      if (p.flipX)
+        component.insert("flip_x", *p.flipX);
+      if (p.flipY)
+        component.insert("flip_y", *p.flipY);
+      if (!component.empty())
+        layout.insert(greeter::kGreeterComponentIds[i], std::move(component));
+    }
+    if (!config.outputs.empty()) {
+      toml::table outputs;
+      for (const auto& [name, local] : config.outputs)
+        outputs.insert(name, buildLayoutTable(local));
+      layout.insert("outputs", std::move(outputs));
+    }
+    return layout;
+  }
+
   [[nodiscard]] toml::table buildTomlTable(const greeter::config::GreeterConfigFile& config) {
     toml::table root;
+    if (config.layout)
+      root.insert("layout", buildLayoutTable(*config.layout));
 
     toml::table session;
     insertString(
@@ -772,6 +949,8 @@ namespace {
 
   [[nodiscard]] toml::table buildSyncTomlTable(const greeter::config::GreeterSyncFile& sync) {
     toml::table root;
+    if (sync.layout)
+      root.insert("layout", buildLayoutTable(*sync.layout));
 
     toml::table session;
     insertString(
@@ -904,6 +1083,9 @@ namespace {
     // Reuse config parser, then keep only sync keys (including the Sync-owned appearance table).
     const greeter::config::GreeterConfigFile full = parseConfig(root, path);
     greeter::config::GreeterSyncFile sync;
+    if (full.layoutValid)
+      sync.layout = full.layout;
+    sync.widgets = full.widgets;
     sync.sessionLast = full.sessionLast;
     sync.appearanceScheme = full.appearanceScheme;
     sync.outputLayout = full.outputLayout;
@@ -1054,6 +1236,7 @@ namespace greeter::config {
   }
 
   GreeterConfigFile loadConfig(const std::filesystem::path& path) {
+    std::erase_if(g_diagnostics, [&](const auto& diagnostic) { return diagnostic.path == path; });
     std::error_code ec;
     if (!std::filesystem::is_regular_file(path, ec) || ec) {
       return {};
@@ -1064,19 +1247,42 @@ namespace greeter::config {
       return parseConfig(table, path);
     } catch (const toml::parse_error& e) {
       recordParseError(path, e);
-      return {};
+      GreeterConfigFile invalid;
+      invalid.widgetsValid = false;
+      invalid.layoutValid = false;
+      return invalid;
     }
   }
 
   bool writeConfig(const std::filesystem::path& path, const GreeterConfigFile& config) {
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
+    (void)loadConfig(path);
+    if (hasDiagnostics(path))
+      return false;
+    if (!config.layoutValid) {
+      layoutDiagnostic(path, toml::table{}, "layout: reload the invalid administrator layout after repair");
+      return false;
+    }
+    if (!config.widgetsValid) {
+      widgetDiagnostics(path, {}, {{"widgets", "reload the invalid administrator collection after repair"}});
+      return false;
+    }
 
     // Declarative file only — the last-used session lives in sync.toml.
     GreeterConfigFile declarative = config;
     declarative.sessionLast.reset();
 
-    const toml::table table = buildTomlTable(declarative);
+    toml::table table = buildTomlTable(declarative);
+    if (const auto result = writeWidgetCollection(table, declarative.widgets); !result) {
+      widgetDiagnostics(path, table, result.error());
+      return false;
+    }
+    if (const auto* layout = table["layout"].as_table()) {
+      (void)parseLayout(*layout, path);
+      if (hasDiagnostics(path))
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
 
     std::ostringstream out;
     out << "# noctalia-greeter greeter.toml (declarative; Nix-safe; UI and Sync never write this)\n";
@@ -1095,20 +1301,22 @@ namespace greeter::config {
     out << "# [keyboard] layout/variant/options/numlock, [pointer] accel_profile/accel_speed\n";
     out << "# [auth] allow_empty_password (bool), request_timeout (0-3600 seconds; default 60, 0 disables)\n";
     out << "# [clock] enabled/position/time_format/date_format/time_font_size/date_font_size\n";
+    out << "# [layout] login_mode, [layout.<component>] placement/visibility and stored transforms\n";
     out << '\n';
     out << formatToml(table);
 
-    std::ofstream file(path, std::ios::binary | std::ios::trunc);
-    if (!file.is_open()) {
-      kLog.warn("failed to open '{}' for write", path.string());
+    // O_NOFOLLOW: root writes here during setup, and the directory is greeter-owned.
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (fd < 0) {
+      kLog.warn("failed to open '{}' for write: {}", path.string(), std::strerror(errno));
       return false;
     }
-    const std::string content = out.str();
-    file.write(content.data(), static_cast<std::streamsize>(content.size()));
-    return file.good();
+    const bool written = writeAll(fd, out.str(), path);
+    return ::close(fd) == 0 && written;
   }
 
   GreeterSyncFile loadSync(const std::filesystem::path& path) {
+    std::erase_if(g_diagnostics, [&](const auto& diagnostic) { return diagnostic.path == path; });
     std::error_code ec;
     if (!std::filesystem::is_regular_file(path, ec) || ec) {
       return {};
@@ -1124,8 +1332,20 @@ namespace greeter::config {
   }
 
   bool writeSync(const std::filesystem::path& path, const GreeterSyncFile& sync) {
-    const toml::table table = buildSyncTomlTable(sync);
+    (void)loadSync(path);
+    if (hasDiagnostics(path))
+      return false;
+    toml::table table = buildSyncTomlTable(sync);
+    if (const auto result = writeWidgetCollection(table, sync.widgets); !result) {
+      widgetDiagnostics(path, table, result.error());
+      return false;
+    }
 
+    if (const auto* layout = table["layout"].as_table()) {
+      (void)parseLayout(*layout, path);
+      if (hasDiagnostics(path))
+        return false;
+    }
     std::ostringstream out;
     out << "# noctalia-greeter sync.toml (UI + Sync; not managed by Nix)\n";
     out << "# [session] last, [session.power] suspend/reboot/shutdown, [[session.actions]] "
@@ -1133,6 +1353,7 @@ namespace greeter::config {
     out << "# [appearance] scheme, theme_mode, corner_radius_scale, font_family\n";
     out << "# [appearance.palette] full color role table, [appearance.wallpaper]/[appearance.wallpapers.<connector>]\n";
     out << "# [output] layout/transforms/scales\n";
+    out << "# [layout] login_mode, [layout.<component>] overrides (administrator fields win)\n";
     out << '\n';
     out << formatToml(table);
 

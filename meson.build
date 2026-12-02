@@ -1,7 +1,8 @@
 project('noctalia-greeter', ['c', 'cpp'],
-  version: '1.7.1',
+  version: files('VERSION'),
+  meson_version: '>=1.1',
   default_options: [
-    'cpp_std=c++20',
+    'cpp_std=c++23',
     'cpp_extensions=false',
     'warning_level=0',
     'b_ndebug=if-release',
@@ -69,97 +70,49 @@ libwebp_dep = dependency('libwebp', required: true)
 libjxl_dep = dependency('libjxl', required: true)
 libjxl_threads_dep = dependency('libjxl_threads', required: true)
 
-# ── Wayland protocol generation ───────────────────────────────────────────────
-wayland_scanner    = find_program('wayland-scanner')
-wayland_protos_dir = wayland_protos_dep.get_variable('pkgdatadir')
+# Unmodified, pinned noctalia-ui snapshot; builds without a shell checkout or network.
+noctalia_ui_build_codecs = true
+subdir('lib')
 
-_protocol_sources = []
+# Unmodified desktop-widget mirror, sharing the UI core configured above.
+subdir('desktop-widgets')
 
-foreach _p : [
-  ['xdg-shell', wayland_protos_dir / 'stable/xdg-shell/xdg-shell.xml'],
-  ['cursor-shape-v1', 'protocols/cursor-shape-v1.xml'],
-  ['fractional-scale-v1', wayland_protos_dir / 'staging/fractional-scale/fractional-scale-v1.xml'],
-  ['viewporter', wayland_protos_dir / 'stable/viewporter/viewporter.xml'],
-]
-  _name = _p[0]
-  _xml  = _p[1]
-
-  _h = custom_target(_name + '-client-header',
-    input:   _xml,
-    output:  _name + '-client-protocol.h',
-    command: [wayland_scanner, 'client-header', '@INPUT@', '@OUTPUT@'],
+# Optional build provenance; source archives and builders without Git remain supported.
+_git_program = find_program('git', required: false)
+_git_revision_header_name = 'greeter_git_revision.h'
+if _git_program.found()
+  _git_revision_h = vcs_tag(
+    input: 'src/greeter/git_revision.h.in',
+    output: 'greeter_git_revision.h',
+    command: [_git_program, 'describe', '--tags', '--always', '--dirty=-dirty', '--abbrev=12'],
+    fallback: 'unknown',
   )
-  _c = custom_target(_name + '-client-source',
-    input:   _xml,
-    output:  _name + '-client-protocol.c',
-    command: [wayland_scanner, 'private-code', '@INPUT@', '@OUTPUT@'],
-    depends: _h,
+else
+  # A distinct name avoids Meson cleaning the configured file as a stale vcs_tag
+  # output when Git disappears between configurations of an existing build.
+  _git_revision_header_name = 'greeter_git_revision_unknown.h'
+  _git_revision_h = configure_file(
+    input: 'src/greeter/git_revision.h.in',
+    output: _git_revision_header_name,
+    configuration: {'VCS_TAG': 'unknown'},
   )
-  _protocol_sources += _c
-endforeach
+endif
+
+_widget_config_sources = files(
+  'src/greeter/widgets/widget_model.cpp',
+  'src/greeter/widgets/widget_config.cpp',
+  'src/greeter/widgets/widget_catalog.cpp',
+  'src/greeter/widgets/widget_settings.cpp',
+  'src/greeter/widgets/widget_settings_validation.cpp',
+)
 
 _greeter_sources = files(
   'src/config/output_identity.c',
-  'src/core/log.cpp',
-  'src/core/deferred_call.cpp',
-  'src/core/resource_paths.cpp',
-  'src/core/ui_phase.cpp',
   'src/time/time_format.cpp',
   'src/time/time_locale.cpp',
   'src/wayland/wayland_client.cpp',
-  'src/wayland/wayland_seat.cpp',
-  'src/render/gl_shared_context.cpp',
-  'src/render/render_context.cpp',
-  'src/render/render_target.cpp',
-  'src/render/backend/render_backend.cpp',
-  'src/render/backend/gles_render_backend.cpp',
-  'src/render/backend/gles_framebuffer.cpp',
-  'src/render/backend/gles_texture_manager.cpp',
-  'src/render/core/color.cpp',
-  'src/render/core/shader_program.cpp',
-  'src/render/core/image_file_loader.cpp',
-  'src/render/core/image_decoder.cpp',
-  'src/render/core/async_texture_cache.cpp',
-  'src/render/core/shared_texture_cache.cpp',
-  'src/render/core/blur_cache.cpp',
-  'src/render/core/cached_layer.cpp',
-  'src/render/programs/rect_program.cpp',
-  'src/render/programs/image_program.cpp',
-  'src/render/programs/glyph_program.cpp',
-  'src/render/programs/linear_gradient_program.cpp',
-  'src/render/programs/blur_program.cpp',
-  'src/render/programs/wallpaper_program.cpp',
-  'src/render/programs/spinner_program.cpp',
-  'src/render/programs/screen_corner_program.cpp',
-  'src/render/programs/effect_program.cpp',
-  'src/render/programs/audio_spectrum_program.cpp',
-  'src/render/programs/graph_program.cpp',
-  'src/render/scene/node.cpp',
-  'src/render/scene/input_area.cpp',
-  'src/render/scene/input_dispatcher.cpp',
-  'src/render/scene/graph_node.cpp',
-  'src/render/text/cairo_text_renderer.cpp',
-  'src/render/text/cairo_glyph_renderer.cpp',
-  'src/render/text/glyph_registry.cpp',
-  'src/render/animation/animation.cpp',
-  'src/render/animation/animation_manager.cpp',
-  'src/render/animation/motion_service.cpp',
-  'src/ui/controls/box.cpp',
-  'src/ui/controls/button.cpp',
-  'src/ui/controls/input.cpp',
-  'src/ui/controls/search_field.cpp',
-  'src/ui/controls/label.cpp',
-  'src/ui/controls/flex.cpp',
-  'src/ui/controls/glyph.cpp',
-  'src/ui/controls/image.cpp',
-  'src/ui/controls/scroll_view.cpp',
-  'src/ui/controls/scrollbar.cpp',
-  'src/ui/controls/spacer.cpp',
-  'src/ui/controls/spinner.cpp',
-  'src/ui/controls/separator.cpp',
-  'src/ui/palette.cpp',
+  'src/wayland/greeter_output_metadata.cpp',
   'src/theme/builtin_palettes.cpp',
-  'src/ui/style.cpp',
   'src/accounts/accounts_icon.cpp',
   'src/greetd/greetd_client.cpp',
   'src/greeter/appearance_sync.cpp',
@@ -168,23 +121,49 @@ _greeter_sources = files(
   'src/greeter/greetd_user.cpp',
   'src/greeter/privileged_state_paths.cpp',
   'src/greeter/greeter_config_io.cpp',
+  'src/greeter/greeter_layout.cpp',
+  'src/greeter/widgets/widget_host.cpp',
+  'src/greeter/widgets/widget_layer.cpp',
+  'src/greeter/widgets/label_widget.cpp',
+  'src/greeter/widgets/clock_widget.cpp',
+  'src/greeter/widgets/widget_image_source.cpp',
+  'src/greeter/widgets/widget_image_loader.cpp',
+  'src/greeter/widgets/sticker_widget.cpp',
+  'src/greeter/widgets/sysmon_snapshot.cpp',
+  'src/greeter/widgets/cpu_ram_provider.cpp',
+  'src/greeter/widgets/cpu_frequency_source.cpp',
+  'src/greeter/widgets/cpu_temperature_source.cpp',
+  'src/greeter/widgets/sysmon_widget.cpp',
+  'src/greeter/widgets/button_widget.cpp',
   'src/greeter/greeter_preferences.cpp',
   'src/greeter/greeter_sessions.cpp',
+  'src/greeter/greeter_model.cpp',
+  'src/greeter/greeter_auth_controller.cpp',
   'src/greeter/greeter_surface.cpp',
+  'src/greeter/greeter_widget_actions.cpp',
   'src/greeter/greeter_window.cpp',
   'src/greeter/logind_resume.cpp',
   'src/greeter/power_actions.cpp',
   'src/greeter/greeter.cpp',
   'src/tools/passwordless_sync_policy.cpp',
   'src/tools/passwordless_sync_policy_xml.cpp',
-) + _protocol_sources
+  'src/greeter/logging.cpp',
+  'src/greeter/resources.cpp',
+  'src/greeter/library_runtime.cpp',
+  'src/greeter/build_info.cpp',
+  'src/greeter/ui/search_field.cpp',
+  'src/greeter/ui/greeter_components.cpp',
+  'src/greeter/render/wallpaper_program.cpp',
+  'src/greeter/render/wallpaper_node.cpp',
+) + _widget_config_sources + [_git_revision_h]
 
 _greeter_inc = [
-  include_directories('src'),
-  include_directories('third_party/wuffs', is_system: true),
+  include_directories('src', 'lib'),
 ]
 
 _greeter_dependencies = [
+  noctalia_desktop_widgets_dep,
+  noctalia_ui_codecs_dep,
   wayland_client_dep,
   egl_dep,
   gles2_dep,
@@ -216,11 +195,18 @@ noctalia_greeter_executable = executable('noctalia-greeter',
   cpp_args: [
     '-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow',
     '-DNOCTALIA_GREETER_VERSION="' + meson.project_version() + '"',
+    '-DNOCTALIA_GREETER_REVISION_HEADER="' + _git_revision_header_name + '"',
+    '-DNOCTALIA_GREETER_LIBRARY_ASSETS_DIR="' + meson.project_source_root() / 'lib' / 'assets' + '"',
     '-DNOCTALIA_GREETER_ASSETS_DIR="' + meson.project_source_root() / 'assets' + '"',
     '-DNOCTALIA_GREETER_INSTALLED_ASSETS_DIR="' + get_option('datadir') / 'noctalia-greeter' / 'assets' + '"',
     '-DNOCTALIA_GREETER_INSTALLED_POLICY_PATH="' + get_option('prefix') / get_option('datadir') / 'polkit-1' / 'actions' / 'org.noctalia.greeter.apply-appearance.policy' + '"',
   ],
   install: true,
+)
+
+install_subdir('lib/assets',
+  install_dir: get_option('datadir') / 'noctalia-greeter' / 'assets' / 'library',
+  strip_directory: true,
 )
 
 install_subdir('assets',
@@ -257,22 +243,26 @@ install_data(
 )
 
 _apply_appearance_support_sources = files(
-  'src/core/log.cpp',
+  'src/greeter/logging.cpp',
   'src/greeter/appearance_sync.cpp',
   'src/greeter/greetd_user.cpp',
   'src/greeter/privileged_state_paths.cpp',
   'src/greeter/greeter_config_io.cpp',
+    'src/greeter/greeter_layout.cpp',
   'src/greeter/greeter_preferences.cpp',
   'src/tools/secure_appearance_sync.cpp',
-)
+  'src/tools/greeter_customization_sync.cpp',
+  'src/greeter/widgets/widget_image_source.cpp',
+  'src/greeter/widgets/widget_image_loader.cpp',
+) + _widget_config_sources
 
 _apply_appearance_sources = _apply_appearance_support_sources + files('src/tools/apply_appearance_main.cpp')
 
-_greeter_tools_inc = include_directories('src')
+_greeter_tools_inc = include_directories('src', 'lib')
 
 apply_appearance_executable = executable('noctalia-greeter-apply-appearance',
   sources: _apply_appearance_sources,
-  dependencies: [nlohmann_dep, tomlplusplus_dep],
+  dependencies: [nlohmann_dep, tomlplusplus_dep, noctalia_ui_codecs_dep],
   include_directories: _greeter_tools_inc,
   cpp_args: [
     '-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow',
@@ -305,17 +295,19 @@ noctalia_greeter_compositor_executable = executable('noctalia-greeter-compositor
     'src/compositor/pointer_config.c',
     'src/compositor/system_keyboard_config.c',
     'src/config/output_identity.c',
-    'src/core/log.cpp',
+    'src/greeter/logging.cpp',
     'src/greeter/greeter_config_io.cpp',
-  ),
+    'src/greeter/greeter_layout.cpp',
+  ) + _widget_config_sources,
   dependencies: [
     wlroots_dep,
     libinput_dep,
     wayland_server_dep,
     xkbcommon_dep,
     tomlplusplus_dep,
+    noctalia_ui_dep,
   ],
-  include_directories: include_directories('src'),
+  include_directories: include_directories('src', 'lib'),
   c_args: [
     '-Wall', '-Wextra', '-Wpedantic', '-Wconversion',
     '-DWLR_USE_UNSTABLE',
@@ -330,10 +322,11 @@ pointer_config_test = executable(
     'tests/pointer_config_test.cpp',
     'src/compositor/pointer_config.c',
     'src/greeter/greeter_config_io.cpp',
-    'src/core/log.cpp',
-  ),
-  dependencies: [libinput_dep, wlroots_dep, tomlplusplus_dep],
-  include_directories: include_directories('src'),
+    'src/greeter/greeter_layout.cpp',
+    'src/greeter/logging.cpp',
+  ) + _widget_config_sources,
+  dependencies: [libinput_dep, wlroots_dep, tomlplusplus_dep, noctalia_ui_dep],
+  include_directories: include_directories('src', 'lib'),
   c_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-DWLR_USE_UNSTABLE'],
   cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
   build_by_default: false,
@@ -346,10 +339,10 @@ greetd_client_response_test = executable(
   sources: files(
     'tests/greetd_client_response_test.cpp',
     'src/greetd/greetd_client.cpp',
-    'src/core/log.cpp',
+    'src/greeter/logging.cpp',
   ),
   dependencies: [nlohmann_dep],
-  include_directories: include_directories('src'),
+  include_directories: include_directories('src', 'lib'),
   cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
   build_by_default: false,
 )
@@ -363,7 +356,7 @@ passwordless_sync_policy_xml_test = executable(
     'src/tools/passwordless_sync_policy_xml.cpp',
   ),
   dependencies: [libxml2_dep],
-  include_directories: include_directories('src'),
+  include_directories: include_directories('src', 'lib'),
   build_by_default: false,
 )
 
@@ -391,14 +384,23 @@ test(
   ],
 )
 
+test(
+  'session-wrapper',
+  find_program('python3'),
+  args: [
+    meson.project_source_root() / 'tests/session_wrapper_test.py',
+    meson.project_source_root() / 'scripts/noctalia-greeter-session',
+  ],
+  timeout: 60,
+)
+
 legacy_staging_compatibility_test = executable(
   'legacy-staging-compatibility-test',
   sources: _apply_appearance_support_sources + files(
     'src/greeter/appearance_config.cpp',
-    'src/render/core/color.cpp',
     'tests/legacy_staging_compatibility_test.cpp',
   ),
-  dependencies: [nlohmann_dep, tomlplusplus_dep],
+  dependencies: [nlohmann_dep, tomlplusplus_dep, noctalia_ui_codecs_dep],
   include_directories: _greeter_tools_inc,
   cpp_args: [
     '-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow',
@@ -409,13 +411,37 @@ legacy_staging_compatibility_test = executable(
 
 test('legacy-staging-compatibility', legacy_staging_compatibility_test)
 
+greeter_customization_sync_test = executable(
+  'greeter-customization-sync-test',
+  sources: _apply_appearance_support_sources + files('tests/greeter_customization_sync_test.cpp'),
+  dependencies: [nlohmann_dep, tomlplusplus_dep, noctalia_ui_codecs_dep],
+  include_directories: _greeter_tools_inc,
+  cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow', '-DNOCTALIA_GREETER_TESTING'],
+  link_args: ['-Wl,--wrap=rename'],
+  build_by_default: false,
+)
+test('greeter-customization-sync', greeter_customization_sync_test)
+
+config_preservation_test = executable(
+  'config-preservation-test',
+  sources: files('tests/config_preservation_test.cpp', 'src/greeter/appearance_config.cpp'),
+  objects: apply_appearance_executable.extract_objects(_apply_appearance_support_sources),
+  dependencies: [nlohmann_dep, tomlplusplus_dep, noctalia_ui_codecs_dep],
+  include_directories: _greeter_tools_inc,
+  cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
+  build_by_default: false,
+)
+test('config-preservation', config_preservation_test)
+test(
+  'setup-config-preservation',
+  find_program('sh'),
+  args: [meson.project_source_root() / 'tests/setup_config_preservation_test.sh', config_preservation_test],
+)
+
 jxl_decoder_test = executable(
   'jxl-decoder-test',
-  sources: files(
-    'tests/jxl_decoder_test.cpp',
-    'src/render/core/image_decoder.cpp',
-  ),
-  dependencies: [libwebp_dep, libjxl_dep, libjxl_threads_dep],
+  sources: files('tests/jxl_decoder_test.cpp', 'src/greeter/logging.cpp'),
+  dependencies: [noctalia_ui_codecs_dep],
   include_directories: _greeter_inc,
   cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
   build_by_default: false,
@@ -426,7 +452,7 @@ test('jxl-decoder', jxl_decoder_test)
 wallpaper_span_geometry_test = executable(
   'wallpaper-span-geometry-test',
   sources: files('tests/wallpaper_span_geometry_test.cpp'),
-  include_directories: include_directories('src'),
+  include_directories: include_directories('src', 'lib'),
   cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
   build_by_default: false,
 )
@@ -439,7 +465,7 @@ greeter_sessions_lookup_test = executable(
     'tests/greeter_sessions_lookup_test.cpp',
     'src/greeter/greeter_sessions.cpp',
   ),
-  include_directories: include_directories('src'),
+  include_directories: include_directories('src', 'lib'),
   cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
   build_by_default: false,
 )
@@ -452,7 +478,7 @@ system_keyboard_config_test = executable(
     'tests/system_keyboard_config_test.c',
     'src/compositor/system_keyboard_config.c',
   ),
-  include_directories: include_directories('src'),
+  include_directories: include_directories('src', 'lib'),
   c_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion'],
   build_by_default: false,
 )
@@ -466,12 +492,32 @@ output_layout_move_test = executable(
     'src/compositor/output_layout_move.c',
   ),
   dependencies: [wlroots_dep, wayland_server_dep, wayland_client_dep],
-  include_directories: include_directories('src'),
+  include_directories: include_directories('src', 'lib'),
   c_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-DWLR_USE_UNSTABLE'],
   build_by_default: false,
 )
 
 test('output-layout-move', output_layout_move_test)
+
+compositor_lifecycle_test = executable(
+  'compositor-lifecycle-test',
+  sources: files('tests/compositor_lifecycle_test.c'),
+  objects: noctalia_greeter_compositor_executable.extract_objects(files(
+    'src/compositor/output_layout_move.c',
+    'src/compositor/output_render.c',
+    'src/compositor/pointer_config.c',
+    'src/compositor/system_keyboard_config.c',
+    'src/config/output_identity.c',
+    'src/greeter/logging.cpp',
+    'src/greeter/greeter_config_io.cpp',
+    'src/greeter/greeter_layout.cpp',
+  ) + _widget_config_sources),
+  dependencies: [wlroots_dep, libinput_dep, wayland_server_dep, xkbcommon_dep, tomlplusplus_dep, noctalia_ui_dep],
+  include_directories: include_directories('src', 'lib'),
+  c_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-DWLR_USE_UNSTABLE'],
+  link_args: ['-Wl,--wrap=wlr_backend_start', '-Wl,--wrap=wl_display_run'],
+  build_by_default: false,
+)
 
 output_render_test = executable(
   'output-render-test',
@@ -480,7 +526,7 @@ output_render_test = executable(
     'src/compositor/output_render.c',
   ),
   dependencies: [wlroots_dep, wayland_server_dep],
-  include_directories: include_directories('src'),
+  include_directories: include_directories('src', 'lib'),
   c_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-DWLR_USE_UNSTABLE'],
   build_by_default: false,
 )
@@ -493,7 +539,7 @@ output_identity_test = executable(
     'tests/output_identity_test.cpp',
     'src/config/output_identity.c',
   ),
-  include_directories: include_directories('src'),
+  include_directories: include_directories('src', 'lib'),
   cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
   build_by_default: false,
 )
@@ -513,7 +559,7 @@ test(
 session_discovery_test = executable(
   'session-discovery-test',
   sources: files('tests/session_discovery_test.cpp', 'src/greeter/greeter_sessions.cpp'),
-  include_directories: include_directories('src'),
+  include_directories: include_directories('src', 'lib'),
   cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
   build_by_default: false,
 )
@@ -523,7 +569,7 @@ test('session-discovery', session_discovery_test)
 time_format_test = executable(
   'time-format-test',
   sources: files('tests/time_format_test.cpp', 'src/time/time_format.cpp'),
-  include_directories: include_directories('src'),
+  include_directories: include_directories('src', 'lib'),
   cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
   build_by_default: false,
 )
@@ -533,7 +579,7 @@ test('time-format', time_format_test)
 time_locale_test = executable(
   'time-locale-test',
   sources: files('tests/time_locale_test.cpp', 'src/time/time_locale.cpp', 'src/time/time_format.cpp'),
-  include_directories: include_directories('src'),
+  include_directories: include_directories('src', 'lib'),
   cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
   build_by_default: false,
 )
@@ -553,6 +599,176 @@ greeter_frame_loop_test = executable(
   build_by_default: false,
 )
 
+greeter_layout_test = executable(
+  'greeter-layout-test',
+  sources: files('tests/greeter_layout_test.cpp'),
+  objects: noctalia_greeter_executable.extract_objects(_greeter_sources),
+  dependencies: _greeter_dependencies,
+  include_directories: _greeter_inc,
+  build_by_default: false,
+)
+test('greeter-layout', greeter_layout_test)
+
+widget_model_test = executable(
+  'widget-model-test',
+  sources: files('tests/widget_model_test.cpp', 'src/greeter/widgets/widget_model.cpp'),
+  include_directories: include_directories('src'),
+  cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
+  build_by_default: false,
+)
+test('widget-model', widget_model_test)
+
+widget_config_test = executable(
+  'widget-config-test',
+  sources: files(
+    'tests/widget_config_test.cpp',
+    'src/greeter/widgets/widget_config.cpp',
+    'src/greeter/widgets/widget_model.cpp',
+    'src/greeter/widgets/widget_catalog.cpp',
+    'src/greeter/widgets/widget_settings.cpp',
+    'src/greeter/widgets/widget_settings_validation.cpp',
+  ),
+  dependencies: [tomlplusplus_dep, noctalia_ui_dep],
+  include_directories: _greeter_inc,
+  cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
+  build_by_default: false,
+)
+test('widget-config', widget_config_test)
+
+widget_catalog_test = executable(
+  'widget-catalog-test',
+  sources: files(
+    'tests/widget_catalog_test.cpp',
+    'src/greeter/widgets/widget_model.cpp',
+    'src/greeter/widgets/widget_catalog.cpp',
+  ),
+  include_directories: include_directories('src'),
+  cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
+  build_by_default: false,
+)
+test('widget-catalog', widget_catalog_test)
+
+widget_settings_test = executable(
+  'widget-settings-test',
+  sources: files(
+    'tests/widget_settings_test.cpp',
+    'src/greeter/widgets/widget_catalog.cpp',
+    'src/greeter/widgets/widget_settings.cpp',
+    'src/greeter/widgets/widget_settings_validation.cpp',
+  ),
+  dependencies: noctalia_ui_dep,
+  include_directories: _greeter_inc,
+  cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
+  build_by_default: false,
+)
+test('widget-settings', widget_settings_test)
+
+widget_clock_settings_test = executable(
+  'widget-clock-settings-test',
+  sources: files(
+    'tests/widget_clock_settings_test.cpp',
+    'src/greeter/widgets/widget_catalog.cpp',
+    'src/greeter/widgets/widget_settings.cpp',
+    'src/greeter/widgets/widget_settings_validation.cpp',
+  ),
+  dependencies: noctalia_ui_dep,
+  include_directories: _greeter_inc,
+  cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
+  build_by_default: false,
+)
+test('widget-clock-settings', widget_clock_settings_test)
+
+widget_sysmon_settings_test = executable(
+  'widget-sysmon-settings-test',
+  sources: files(
+    'tests/widget_sysmon_settings_test.cpp',
+    'src/greeter/widgets/widget_catalog.cpp',
+    'src/greeter/widgets/widget_settings.cpp',
+    'src/greeter/widgets/widget_settings_validation.cpp',
+  ),
+  dependencies: noctalia_ui_dep,
+  include_directories: _greeter_inc,
+  cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
+  build_by_default: false,
+)
+test('widget-sysmon-settings', widget_sysmon_settings_test)
+
+widget_button_settings_test = executable(
+  'widget-button-settings-test',
+  sources: files(
+    'tests/widget_button_settings_test.cpp',
+    'src/greeter/widgets/widget_catalog.cpp',
+    'src/greeter/widgets/widget_settings.cpp',
+    'src/greeter/widgets/widget_settings_validation.cpp',
+  ),
+  dependencies: noctalia_ui_dep,
+  include_directories: _greeter_inc,
+  cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
+  build_by_default: false,
+)
+test('widget-button-settings', widget_button_settings_test)
+
+widget_image_source_test = executable(
+  'widget-image-source-test',
+  sources: files('tests/widget_image_source_test.cpp', 'src/greeter/widgets/widget_image_source.cpp'),
+  include_directories: include_directories('src', 'lib'),
+  cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
+  build_by_default: false,
+)
+test('widget-image-source', widget_image_source_test)
+
+widget_image_loader_test = executable(
+  'widget-image-loader-test',
+  sources: files('tests/widget_image_loader_test.cpp'),
+  objects: noctalia_greeter_executable.extract_objects(_greeter_sources),
+  dependencies: _greeter_dependencies,
+  include_directories: _greeter_inc,
+  cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
+  build_by_default: false,
+)
+test('widget-image-loader', widget_image_loader_test)
+
+sysmon_snapshot_test = executable(
+  'sysmon-snapshot-test',
+  sources: files(
+    'tests/sysmon_snapshot_test.cpp',
+    'src/greeter/widgets/sysmon_snapshot.cpp',
+    'src/greeter/widgets/widget_settings.cpp',
+    'src/greeter/widgets/widget_catalog.cpp',
+  ),
+  include_directories: include_directories('src'),
+  cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
+  build_by_default: false,
+)
+test('sysmon-snapshot', sysmon_snapshot_test)
+
+cpu_ram_provider_test = executable(
+  'cpu-ram-provider-test',
+  sources: files(
+    'tests/cpu_ram_provider_test.cpp',
+    'src/greeter/widgets/cpu_ram_provider.cpp',
+    'src/greeter/widgets/cpu_frequency_source.cpp',
+    'src/greeter/widgets/cpu_temperature_source.cpp',
+    'src/greeter/widgets/sysmon_snapshot.cpp',
+  ),
+  include_directories: include_directories('src'),
+  cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
+  build_by_default: false,
+)
+test('cpu-ram-provider', cpu_ram_provider_test)
+
+greeter_auth_controller_test = executable(
+  'greeter-auth-controller-test',
+  sources: files('tests/greeter_auth_controller_test.cpp'),
+  objects: noctalia_greeter_executable.extract_objects(_greeter_sources),
+  dependencies: _greeter_dependencies,
+  include_directories: _greeter_inc,
+  cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
+  build_by_default: false,
+)
+
+test('greeter-auth-controller', greeter_auth_controller_test)
+
 test(
   'greeter-frame-loop',
   find_program('sh'),
@@ -564,6 +780,49 @@ test(
   timeout: 30,
 )
 
+greeter_widget_runtime_test = executable(
+  'greeter-widget-runtime-test',
+  sources: files('tests/greeter_widget_runtime_test.cpp'),
+  objects: noctalia_greeter_executable.extract_objects(_greeter_sources),
+  dependencies: _greeter_dependencies,
+  include_directories: _greeter_inc,
+  cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
+  link_args: ['-Wl,--wrap=_ZN7greeter14CpuRamProvider6sampleEv'],
+  build_by_default: false,
+)
+
+test(
+  'greeter-widget-runtime',
+  find_program('sh'),
+  args: [
+    meson.project_source_root() / 'tests/greeter_widget_runtime_test.sh',
+    noctalia_greeter_compositor_executable,
+    greeter_widget_runtime_test,
+  ],
+  timeout: 60,
+)
+
+greeter_widget_images_test = executable(
+  'greeter-widget-images-test',
+  sources: files('tests/greeter_widget_images_test.cpp'),
+  objects: noctalia_greeter_executable.extract_objects(_greeter_sources),
+  dependencies: _greeter_dependencies,
+  include_directories: _greeter_inc,
+  cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
+  build_by_default: false,
+)
+
+test(
+  'greeter-widget-images',
+  find_program('sh'),
+  args: [
+    meson.project_source_root() / 'tests/greeter_widget_images_test.sh',
+    noctalia_greeter_compositor_executable,
+    greeter_widget_images_test,
+  ],
+  timeout: 60,
+)
+
 greeter_user_switch_test = executable(
   'greeter-user-switch-test',
   sources: files('tests/greeter_user_switch_test.cpp'),
@@ -571,7 +830,7 @@ greeter_user_switch_test = executable(
   dependencies: _greeter_dependencies + [dependency('threads')],
   include_directories: _greeter_inc,
   cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
-  link_args: ['-Wl,--wrap=wl_proxy_add_listener', '-Wl,--wrap=poll'],
+  link_args: ['-Wl,--wrap=wl_proxy_add_listener', '-Wl,--wrap=poll', '-Wl,--wrap=__poll_chk'],
   build_by_default: false,
 )
 
@@ -581,6 +840,17 @@ test(
   args: [
     meson.project_source_root() / 'tests/greeter_user_switch_test.sh',
     noctalia_greeter_compositor_executable,
+    greeter_user_switch_test,
+  ],
+  timeout: 60,
+)
+
+test(
+  'compositor-lifecycle',
+  find_program('sh'),
+  args: [
+    meson.project_source_root() / 'tests/compositor_lifecycle_test.sh',
+    compositor_lifecycle_test,
     greeter_user_switch_test,
   ],
   timeout: 60,
@@ -611,11 +881,11 @@ wallpaper_program_pixel_test = executable(
   'wallpaper-program-pixel-test',
   sources: files(
     'tests/wallpaper_program_pixel_test.cpp',
-    'src/render/programs/wallpaper_program.cpp',
-    'src/render/core/shader_program.cpp',
+    'src/greeter/render/wallpaper_program.cpp',
+    'src/greeter/render/wallpaper_node.cpp',
   ),
-  dependencies: [egl_dep, gles2_dep],
-  include_directories: include_directories('src'),
+  dependencies: [noctalia_ui_dep],
+  include_directories: include_directories('src', 'lib'),
   cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
   build_by_default: false,
 )
@@ -624,4 +894,17 @@ test(
   'wallpaper-program-pixels',
   wallpaper_program_pixel_test,
   env: ['LIBGL_ALWAYS_SOFTWARE=1'],
+)
+
+
+test(
+  'version-metadata',
+  find_program('python3'),
+  args: [
+    meson.project_source_root() / 'tests/version_metadata_test.py',
+    noctalia_greeter_executable,
+    meson.project_source_root() / 'VERSION',
+    _git_revision_h,
+    meson.project_source_root() / 'scripts/validate-release-version',
+  ],
 )

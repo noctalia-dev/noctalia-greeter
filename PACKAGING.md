@@ -18,13 +18,13 @@ AppStream, etc.):
 | Homepage | https://github.com/noctalia-dev/noctalia-greeter |
 | Docs | https://docs.noctalia.dev |
 | License | Project: MIT ([LICENSE](LICENSE)); with bundled Wuffs: `MIT AND (Apache-2.0 OR MIT)` |
-| Version | Meson `project(... version: ...)` in [`meson.build`](meson.build) |
+| Version | [`VERSION`](VERSION) (shared by Meson and Nix) |
 | Session wrapper | `noctalia-greeter-session` (what greetd should run) |
 
 ## Build
 
-- Build system: [Meson](https://mesonbuild.com/) + Ninja. The repo [`Justfile`](Justfile) is convenience only.
-- Language: C++20 (greeter client), C (wlroots compositor).
+- Build system: [Meson](https://mesonbuild.com/) >= 1.1 + Ninja. The repo [`Justfile`](Justfile) is convenience only.
+- Language: C++23 (greeter client), C (wlroots compositor).
 - Recommended for packages: `meson setup build --buildtype=plain`.
 - **wlroots 0.20** and **wayland-server** are required (the compositor is not optional).
 
@@ -35,10 +35,50 @@ meson test -C build --print-errorlogs
 ```
 
 Build environments need Meson, Ninja, a C/C++ compiler, and pkg-config.
-Building from a Git checkout also requires Git. Map these requirements to
+Git is optional; when available in a checkout it supplies build revision metadata. Map these requirements to
 the target distribution's package names and build dependency conventions.
 
 Install with the prefix you intend to ship. Greetd `command` must point at the installed `noctalia-greeter-session` path (often `/usr/bin/...`, not `/usr/local/bin/...`).
+
+### Versions and shared libraries
+
+Bump the single line in [`VERSION`](VERSION) before tagging `v<VERSION>`.
+Meson, Nix, `--version`/`-v`, and startup logs read that release version.
+Git checkouts additionally report `git describe --tags --always --dirty=-dirty
+--abbrev=12`; Meson refreshes this during builds. Source archives and builds
+without Git omit the revision from the display label. The release and AUR
+workflows check their tag against `VERSION` before publishing or updating a
+package.
+
+Pushing a matching `v<VERSION>` tag runs the GitHub Release workflow, following
+Noctalia's release process. It generates commit-based release notes and attaches
+two source archives: `noctalia-greeter-v<VERSION>.tar.gz` and
+`noctalia-greeter-latest.tar.gz`. Both contain the same source tree under
+`noctalia-greeter-release/`, including `VERSION`, the vendored `lib/` and `desktop-widgets/`, assets,
+licenses and Nix definitions. Git metadata, GitHub workflow files and Nix build
+result links are excluded. These are source archives, not prebuilt binaries.
+Rerunning the workflow for an existing release refreshes its assets and preserves
+its release notes. The existing AUR update workflow continues to run separately
+on version tags. Existing tags are not automatically backfilled with releases.
+
+The Noctalia UI core (`lib/`) and desktop-widget library (`desktop-widgets/`)
+are local source mirrors. Builds never fetch either library or require a sibling
+checkout. Generic changes belong in Noctalia first; then resync the corresponding
+subtree unmodified and run the greeter suite. Mirroring can use Noctalia's current
+working tree; an upstream commit is not a prerequisite.
+
+With Git and rsync installed, use `just sync-lib` or `just sync-desktopwidgets`
+to mirror from the sibling `../noctalia` checkout. For another location, run
+`tools/sync-lib.sh /path/to/noctalia` or
+`tools/sync-desktopwidgets.sh /path/to/noctalia`. Both helpers refuse to overwrite
+uncommitted changes in their destination subtree. The UI sync includes
+`third_party/` because the greeter uses its codec pack.
+
+Copy Noctalia's root LICENSE into each mirror and preserve library assets and
+third-party notices. Include both subtrees in source archives and Nix inputs.
+The widget library consumes the greeter's existing `noctalia_ui_dep`, so there is
+one UI core per binary and no separately installed widget shared library.
+Greeter adapters, configuration validation and providers stay outside the mirrors.
 
 ### Installed layout
 
@@ -55,6 +95,8 @@ Install with the prefix you intend to ship. Greetd `command` must point at the i
 <prefix>/lib/tmpfiles.d/noctalia-greeter.conf       # optional; see below
 ```
 
+The default UI supports full and configured-defaults compact cards. Administrator component settings live under `[layout]` in `greeter.toml`; existing appearance sync does not export or overwrite them. No running Noctalia shell or editor is required for the UI. See [component configuration](docs/user/configuration.md#component-layout).
+
 The shipped `assets/` tree is **required at runtime**. Copying only `noctalia-greeter` breaks fonts, icons, and UI resources.
 
 The conventional-distribution `passwordless-sync` policy manager is part of
@@ -68,6 +110,9 @@ normally `/usr/share/polkit-1/actions`. The standard distribution prefix
 normally discovered merely because the greeter was built with that prefix.
 
 Runtime override: `NOCTALIA_GREETER_ASSETS_DIR` points at an alternate assets tree.
+Shared glyph fonts come from its `library/` subtree, falling back to the shipped
+library assets when only application artwork is overridden.
+`NOCTALIA_GREETER_LIBRARY_ASSETS_DIR` can override those fonts separately.
 
 ## Dependencies
 
@@ -98,17 +143,13 @@ Notes packagers hit often:
 
 ### Vendored (no system package)
 
-Shipped under `third_party/`: **Wuffs** (image decode), under
-`Apache-2.0 OR MIT`. The vendored `third_party/wuffs/wuffs-v0.4.c` contains its
-copyright and SPDX notice, but the separate license texts are not included in
-this source tree.
-
-Packages should install Wuffs' applicable license texts and preserve its
-copyright notice alongside the project's [LICENSE](LICENSE). Obtain the
-license texts from the Wuffs revision recorded in the vendored file and
-preserve that file's copyright notice.
-The installed Tabler assets also include `fonts/tabler-icons-license.txt`;
-preserve it when packaging the required `assets/` tree.
+The shared UI and widget libraries live under `lib/` and `desktop-widgets/`
+(MIT; see their LICENSE files). Wuffs image
+decoding is bundled under `lib/third_party/wuffs/` (`Apache-2.0 OR MIT`), including
+both license texts. Packages should preserve these notices alongside the
+project's [LICENSE](LICENSE). The required assets include
+`library/fonts/tabler-icons-license.txt`; preserve it when packaging the asset
+tree.
 
 ### Runtime
 
@@ -155,7 +196,15 @@ command = "/usr/bin/noctalia-greeter-session"
 user = "greeter"
 ```
 
-Use the real path from your package prefix. Optional pinned session:
+Use the real path from your package prefix.
+
+The compositor admits toplevels only from its launched greeter PID. Package
+launchers around the greeter binary must `exec` the final executable, preserving
+that PID. The session wrapper uses `/tmp/noctalia-runtime-<uid>`, requires a real
+directory owned by that UID, and enforces mode `0700`; it refuses a symlink or
+foreign-owned path before starting the compositor.
+
+Optional pinned session:
 
 ```toml
 command = "/usr/bin/noctalia-greeter-session -- --session niri"

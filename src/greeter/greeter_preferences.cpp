@@ -5,6 +5,7 @@
 #include "greeter/greeter_config_store.h"
 #include "greeter/privileged_state_paths.h"
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <cerrno>
@@ -16,6 +17,7 @@
 #include <optional>
 #include <pwd.h>
 #include <ranges>
+#include <set>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
@@ -28,6 +30,85 @@ namespace {
 
   constexpr mode_t kSyncedDirMode = S_IRWXU | S_IRGRP | S_IXGRP;
   constexpr mode_t kGreeterConfMode = S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH;
+
+  bool validLegacyClockPosition(std::string_view position) {
+    constexpr std::array<std::string_view, 8> positions{"above-panel", "top-left",      "top-center",   "top-right",
+                                                        "bottom-left", "bottom-center", "bottom-right", "center-left"};
+    return std::ranges::find(positions, position) != positions.end();
+  }
+
+  void mapLegacyCorner(greeter::ComponentPlacement& part, const std::optional<std::string>& legacy) {
+    if (!legacy)
+      return;
+    if (*legacy == "hidden") {
+      if (!part.visible)
+        part.visible = false;
+    } else if (!part.anchor && greeter::validLayoutAnchor(*legacy))
+      part.anchor = *legacy;
+  }
+
+  greeter::GreeterLayoutConfig
+  overlayLayout(greeter::GreeterLayoutConfig base, const greeter::GreeterLayoutConfig& preferred) {
+    base.outputs.clear();
+    if (preferred.loginPresentation)
+      base.loginPresentation = preferred.loginPresentation;
+    for (std::size_t i = 0; i < base.components.size(); ++i) {
+      auto& target = base.components[i];
+      const auto& source = preferred.components[i];
+      const auto prefer = [](auto& destination, const auto& value) {
+        if (value)
+          destination = value;
+      };
+      prefer(target.visible, source.visible);
+      prefer(target.anchor, source.anchor);
+      prefer(target.x, source.x);
+      prefer(target.y, source.y);
+      prefer(target.width, source.width);
+      prefer(target.output, source.output);
+      prefer(target.rotation, source.rotation);
+      prefer(target.scale, source.scale);
+      prefer(target.flipX, source.flipX);
+      prefer(target.flipY, source.flipY);
+    }
+    return base;
+  }
+  greeter::GreeterLayoutConfig
+  resolveStoredLayout(const greeter::config::GreeterConfigFile& file, const greeter::config::GreeterSyncFile& sync) {
+    auto result = file.layout.value_or(greeter::GreeterLayoutConfig{});
+    // Explicit legacy administrator keys also outrank Sync; their defaults do not.
+    auto& clock = result.components[1];
+    if (!clock.visible && file.clockEnabled)
+      clock.visible = file.clockEnabled;
+    if (!clock.anchor && file.clockPosition && validLegacyClockPosition(*file.clockPosition))
+      clock.anchor = file.clockPosition;
+    auto& branding = result.components[2];
+    if (!branding.visible && file.appearanceHideLogo)
+      branding.visible = !*file.appearanceHideLogo;
+    mapLegacyCorner(result.components[3], file.appearancePowerButtonsPosition);
+    mapLegacyCorner(result.components[4], file.appearanceSchemeSelectorPosition);
+
+    const auto admin = result;
+    const auto synced =
+        file.layoutValid ? sync.layout.value_or(greeter::GreeterLayoutConfig{}) : greeter::GreeterLayoutConfig{};
+    result = overlayLayout(synced, admin);
+    std::set<std::string> outputs;
+    for (const auto& [name, unused] : synced.outputs)
+      outputs.insert(name);
+    for (const auto& [name, unused] : admin.outputs)
+      outputs.insert(name);
+    for (const auto& name : outputs) {
+      auto localSync = synced;
+      localSync.outputs.clear();
+      if (const auto local = synced.outputs.find(name); local != synced.outputs.end())
+        localSync = overlayLayout(localSync, local->second);
+      auto localAdmin = admin;
+      localAdmin.outputs.clear();
+      if (const auto local = admin.outputs.find(name); local != admin.outputs.end())
+        localAdmin = overlayLayout(localAdmin, local->second);
+      result.outputs.emplace(name, overlayLayout(localSync, localAdmin));
+    }
+    return result;
+  }
 
   [[nodiscard]] std::string trim(std::string_view value) {
     std::size_t begin = 0;
@@ -387,6 +468,10 @@ namespace greeter {
     }
     if (appearanceUpdate.has_value()) {
       sync.appearance = appearanceUpdate->appearance;
+      if (appearanceUpdate->layout)
+        sync.layout = appearanceUpdate->layout->empty() ? std::nullopt : appearanceUpdate->layout;
+      if (appearanceUpdate->widgets)
+        sync.widgets = appearanceUpdate->widgets->instances ? appearanceUpdate->widgets : std::nullopt;
       if (appearanceUpdate->replaceSession) {
         sync.sessionPowerSuspend = appearanceUpdate->sessionPowerSuspend;
         sync.sessionPowerReboot = appearanceUpdate->sessionPowerReboot;
@@ -397,12 +482,53 @@ namespace greeter {
     return config::writeSync(syncPath, sync);
   }
 
+  GreeterLayoutConfig
+  effectiveGreeterLayout(const GreeterPreferences& prefs, std::string_view connector, std::string_view identifier) {
+    auto layout = prefs.layout;
+    const auto local = prefs.layout.outputs.find(std::string(identifier));
+    const auto named = prefs.layout.outputs.find(std::string(connector));
+    if (local != prefs.layout.outputs.end())
+      layout = local->second;
+    if (named != prefs.layout.outputs.end())
+      layout = named->second;
+    layout.outputs.clear();
+    auto& clock = layout.components[1];
+    if (!clock.visible)
+      clock.visible = prefs.clockEnabled;
+    if (!clock.anchor && prefs.clockPosition != "center-left")
+      clock.anchor = prefs.clockPosition;
+    auto& brand = layout.components[2];
+    if (!brand.visible)
+      brand.visible = !prefs.hideLogo;
+    mapLegacyCorner(layout.components[3], prefs.powerButtonsPosition);
+    mapLegacyCorner(layout.components[4], prefs.schemeSelectorPosition);
+    return layout;
+  }
+
   GreeterPreferences loadGreeterPreferences() {
     migrateLegacyRuntimeKeysToSync();
     const config::GreeterConfigFile file = config::loadConfig(greeterConfPath());
     const config::GreeterSyncFile sync = config::loadSync(greeterSyncPath());
 
     GreeterPreferences prefs;
+    prefs.layout = resolveStoredLayout(file, sync);
+    prefs.administratorWidgets = file.widgets.has_value() || !file.widgetsValid;
+    if (!prefs.administratorWidgets) {
+      DefaultClockOverrides overrides;
+      if (file.layout)
+        overrides.placement = file.layout->components[1];
+      if (!overrides.placement.visible)
+        overrides.placement.visible = file.clockEnabled;
+      if (!overrides.placement.anchor && file.clockPosition && validLegacyClockPosition(*file.clockPosition))
+        overrides.placement.anchor = file.clockPosition;
+      overrides.timeFormat = file.clockTimeFormat;
+      overrides.dateFormat = file.clockDateFormat;
+      overrides.timeFontSize = file.clockTimeFontSize;
+      overrides.dateFontSize = file.clockDateFontSize;
+      prefs.defaultClockOverrides = overrides;
+    }
+    if (file.widgetsValid)
+      prefs.widgets = file.widgets.has_value() ? file.widgets : sync.widgets;
     prefs.defaultSession = file.sessionDefault;
     prefs.defaultUser = file.userDefault;
     prefs.session = sync.sessionLast;
@@ -426,13 +552,10 @@ namespace greeter {
       prefs.clockEnabled = *file.clockEnabled;
     }
     if (file.clockPosition.has_value()) {
-      constexpr std::array<std::string_view, 7> kClockPositions{"above-panel", "top-left",    "top-center",
-                                                                "top-right",   "bottom-left", "bottom-center",
-                                                                "bottom-right"};
-      if (std::ranges::find(kClockPositions, *file.clockPosition) != kClockPositions.end()) {
+      if (validLegacyClockPosition(*file.clockPosition)) {
         prefs.clockPosition = *file.clockPosition;
       } else {
-        kLog.warn("invalid clock.position '{}' (using above-panel)", *file.clockPosition);
+        kLog.warn("invalid clock.position '{}' (using center-left)", *file.clockPosition);
       }
     }
     if (file.clockTimeFormat.has_value()) {
@@ -454,6 +577,94 @@ namespace greeter {
       prefs.authRequestTimeoutSec = *file.authRequestTimeoutSec;
     }
     return prefs;
+  }
+
+  GreeterWidgetProfile resolveGreeterWidgetProfile(
+      const GreeterPreferences& prefs, std::string_view connector, std::string_view identifier
+  ) {
+    const bool builtin = !prefs.widgets || !prefs.widgets->instances;
+    GreeterWidgetProfile profile;
+    profile.placeDefaultClocks = builtin;
+    const auto makeClock = [](std::string_view id, bool date) {
+      WidgetInstance widget;
+      widget.id = id;
+      widget.type = "clock";
+      widget.placement = WidgetAnchorPlacement{WidgetAnchor::CenterLeft, date ? 5.0 : 0.0, date ? 50.0 : -15.0};
+      widget.settings = {
+          {"format", std::string(date ? "%A, %x" : "{:%H:%M}")},
+          {"font_size", date ? 19.0 : 112.0},
+          {"font_weight", std::int64_t{date ? 500 : 300}},
+          {"tight_text", true},
+          {"center_text", false},
+          {"background", false},
+          {"shadow", date}
+      };
+      return widget;
+    };
+    if (builtin)
+      profile.instances = {makeClock(kDefaultTimeWidget, false), makeClock(kDefaultDateWidget, true)};
+    else
+      profile.instances = *prefs.widgets->instances;
+    for (auto& widget : profile.instances) {
+      if (!widget.output || (*widget.output != connector && *widget.output != identifier))
+        continue;
+      for (const auto id : {kDefaultTimeWidget, kDefaultDateWidget}) {
+        const auto prefix = std::string(id) + "-";
+        if (widget.id.starts_with(prefix)
+            && widget.id.size() == prefix.size() + 32
+            && std::ranges::all_of(std::string_view(widget.id).substr(prefix.size()), [](char c) {
+                 return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+               })) {
+          widget.id = id;
+        }
+      }
+    }
+    if (!prefs.defaultClockOverrides || prefs.administratorWidgets)
+      return profile;
+    const auto& overrides = *prefs.defaultClockOverrides;
+    const auto& placement = overrides.placement;
+    if (placement.anchor
+        || placement.x
+        || placement.y
+        || placement.width
+        || placement.output
+        || placement.scale
+        || placement.rotation
+        || placement.flipX
+        || placement.flipY)
+      profile.placeDefaultClocks = true;
+    for (const bool date : {false, true}) {
+      const auto id = date ? kDefaultDateWidget : kDefaultTimeWidget;
+      auto it = std::ranges::find(profile.instances, id, &WidgetInstance::id);
+      if (it == profile.instances.end() && placement.visible == true) {
+        profile.instances.push_back(makeClock(id, date));
+        it = std::prev(profile.instances.end());
+        profile.placeDefaultClocks = true;
+      }
+      if (it == profile.instances.end() || it->type != "clock")
+        continue;
+      if (placement.visible)
+        it->enabled = *placement.visible;
+      if (placement.output)
+        it->output = placement.output;
+      // The legacy group supplies explicitly owned transforms once.
+      if (placement.rotation)
+        it->transform.rotation = 0;
+      if (placement.flipX)
+        it->transform.flipX = false;
+      if (placement.flipY)
+        it->transform.flipY = false;
+      const auto& format = date ? overrides.dateFormat : overrides.timeFormat;
+      if (format) {
+        it->settings["format"] = *format;
+        if (format->empty())
+          it->enabled = false;
+      }
+      const auto& fontSize = date ? overrides.dateFontSize : overrides.timeFontSize;
+      if (fontSize)
+        it->settings["font_size"] = static_cast<double>(std::min(*fontSize, 4096.0F));
+    }
+    return profile;
   }
 
   bool installGreeterSystemLayout(const std::string_view greeterUser, std::string& errorOut) {
@@ -485,10 +696,16 @@ namespace greeter {
 
     const auto confPath = greeterConfPath();
     const bool confExisted = std::filesystem::exists(confPath, ec) && !ec;
+    // Load before unlinking a symlinked config so its content carries over into the real file.
+    config::clearConfigDiagnostics();
+    const config::GreeterConfigFile file = config::loadConfig(confPath);
+    if (!config::configDiagnostics().empty()) {
+      errorOut = "refusing to overwrite invalid greeter.toml: " + config::configDiagnostics().front().message;
+      return false;
+    }
     if (!greeter::privileged_state::removeSymlinkIfPresent(confPath, errorOut)) {
       return false;
     }
-    const config::GreeterConfigFile file = config::loadConfig(confPath);
     if (!config::writeConfig(confPath, file)) {
       errorOut = "failed to write greeter.toml";
       return false;
@@ -528,6 +745,10 @@ namespace greeter {
     migrateLegacyRuntimeKeysToSync();
     const auto path = greeterSyncPath();
     config::GreeterSyncFile sync = config::loadSync(path);
+    if (std::ranges::any_of(config::configDiagnostics(), [&](const auto& d) { return d.path == path; })) {
+      kLog.warn("refusing to overwrite invalid {}", path.string());
+      return false;
+    }
 
     if (prefs.session.has_value() && !prefs.session->empty()) {
       sync.sessionLast = *prefs.session;

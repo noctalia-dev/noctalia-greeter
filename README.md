@@ -29,6 +29,10 @@ A minimal login greeter for [greetd](https://github.com/kennylevinsen/greetd) th
 
 Noctalia Greeter is the screen you see before your desktop session starts. It lets you pick a user, enter your password, choose a Wayland session, and pick a color scheme - with the same visual language as Noctalia. A [configurable clock](docs/user/configuration.md#clock) uses Noctalia-compatible time/date formats, separate time and date font sizes, and the active greeter palette.
 
+The default UI uses two shared Clock widgets for time/date beside a right-side login card and Noctalia’s current default palette. Configuring both a default user and session enables a compact card without pickers; **Esc** returns to account selection. [Component layout](docs/user/configuration.md#component-layout) supports per-component placement, visibility, rotation, scaling, and flips in `greeter.toml`, with unset fields inherited from `sync.toml`.
+
+[Widget profiles](docs/user/configuration.md#desktop-widgets) can add shared desktop widgets beneath the native login UI. Sysmon samples visible CPU, RAM, and swap requests once per second across outputs. Stickers share validated installed PNGs across outputs. The [constrained helper](docs/user/sync.md#customization-payload) can install customization profiles and managed images; Noctalia customization Apply is still being integrated.
+
 The default date format matches Noctalia (`%A, %x`). When no time locale is inherited, the greeter reads the system locale configuration, then falls back to an installed English locale. See [Clock](docs/user/configuration.md#clock) for locale precedence and overrides.
 
 Long session and color scheme menus fit within the screen and show a scrollbar.
@@ -44,7 +48,7 @@ Pair it with **[Noctalia v5](https://github.com/noctalia-dev/noctalia)** if you 
 Follow the **[installation guide](docs/user/installation.md)** for distribution
 packages, NixOS, greetd configuration, and a safe handoff from another display
 manager. If no package is available, use the separate
-**[source-build guide](docs/user/building-from-source.md)**, then return to the
+**[source-build guide](docs/user/building-from-source.md)** (C++23, Meson >= 1.1; shared UI and widget libraries bundled in `lib/` and `desktop-widgets/`), then return to the
 main installation flow.
 
 After installation:

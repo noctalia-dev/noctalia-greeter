@@ -1,16 +1,23 @@
 # noctalia-greeter, Justfile
 
-# Configure debug build dir
+# Configure debug build dir (-Og keeps toolchain fortify checks effective)
 configure:
-  meson setup build --reconfigure
+  meson setup build --reconfigure -Dcpp_std=c++23 -Doptimization=g
 
 # Default target: build debug
 build: configure
   meson compile -C build
 
+# Mirror shared sources from the sibling Noctalia working tree.
+sync-lib:
+  ./tools/sync-lib.sh
+
+sync-desktopwidgets:
+  ./tools/sync-desktopwidgets.sh
+
 # Configure release build dir
 configure-release:
-  meson setup build-release --buildtype=release -Dnative_optimizations=true --reconfigure
+  meson setup build-release --buildtype=release -Dnative_optimizations=true --reconfigure -Dcpp_std=c++23
 
 # Release build
 build-release: configure-release
@@ -93,7 +100,7 @@ run-local: build
 
 # Configure AddressSanitizer build dir
 configure-asan:
-  meson setup build-asan --buildtype=debug -Db_sanitize=address -Db_lundef=false --reconfigure
+  meson setup build-asan --buildtype=debug -Db_sanitize=address -Db_lundef=false --reconfigure -Dcpp_std=c++23 -Doptimization=g
 
 # Build AddressSanitizer variant
 build-asan: configure-asan

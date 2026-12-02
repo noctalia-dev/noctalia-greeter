@@ -1,30 +1,40 @@
 #pragma once
 
 #include "config/config_types.h"
-#include "greetd/greetd_client.h"
 #include "greeter/appearance_config.h"
+#include "greeter/greeter_auth_controller.h"
+#include "greeter/greeter_layout.h"
+#include "greeter/greeter_model.h"
 #include "greeter/greeter_sessions.h"
+#include "greeter/render/wallpaper_types.h"
+#include "greeter/widgets/cpu_ram_provider.h"
+#include "greeter/widgets/widget_actions.h"
+#include "greeter/widgets/widget_image_source.h"
+#include "greeter/widgets/widget_model.h"
 #include "render/animation/animation_manager.h"
 #include "render/core/color.h"
 #include "render/core/texture_handle.h"
-#include "render/core/wallpaper_types.h"
 #include "render/scene/input_dispatcher.h"
 #include "render/scene/node.h"
 
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <sys/types.h>
 #include <vector>
+
+namespace greeter {
+  class WidgetLayer;
+  class WidgetHost;
+} // namespace greeter
 
 class Box;
 class Button;
+class ContextMenuControl;
 class Glyph;
 class GreeterWindow;
 class Input;
@@ -33,13 +43,16 @@ class Scrollbar;
 class InputArea;
 class Label;
 class RenderContext;
+class Renderer;
 class ImageNode;
 class RectNode;
 class WallpaperNode;
+class GreeterLoginPanel;
+class GreeterChrome;
 
 class GreeterSurface {
 public:
-  GreeterSurface();
+  GreeterSurface(GreeterModel& model, GreeterAuthController& auth, GreeterViewId viewId);
   ~GreeterSurface();
 
   void initialize(RenderContext* context);
@@ -47,31 +60,9 @@ public:
   void setWindow(GreeterWindow* window);
   void setBoundOutputName(std::string outputName);
   void setWallpaperSpanParams(const WallpaperSpanParams& params);
-  void setGreetdClient(GreetdClient* client);
-  void setUsername(const std::string& username);
-  void setOnExitRequested(std::function<void()> callback);
-  void setOnStateChanged(std::function<void(GreeterSurface*)> callback);
-  void setOnUserSelectionRequested(std::function<bool()> callback);
-  void setOnAuthBeginRequested(std::function<bool(GreeterSurface*)> callback);
-  void setOnAuthEnded(std::function<void(GreeterSurface*)> callback);
-  void setOnGreetdTransportError(std::function<void(const GreetdError&)> callback);
   void setKeyboardOwner(bool owner) noexcept;
-
-  void mirrorStateFrom(const GreeterSurface& other);
-
-  // Drive the greetd auth conversation forward when its socket is readable.
-  void onGreetdReadable();
-  // Fail closed without sending another request when the shared greetd backend
-  // can no longer make progress.
-  void setGreetdUnavailable(std::string_view reason);
-  // Prevent this surface from starting a second conversation on the shared
-  // greetd connection while another output owns authentication.
-  void setSharedAuthBlocked(bool blocked);
-  // Cancel before changing the shared account selection. Keep ownership until
-  // the cancel reply; refuse changes once the session handoff has started.
-  [[nodiscard]] bool cancelAuthentication();
-  // True while this surface is mid-conversation with greetd.
-  [[nodiscard]] bool authInProgress() const noexcept { return m_authenticating; }
+  void syncModel(bool closeSelectionMenus);
+  [[nodiscard]] GreeterViewId viewId() const noexcept { return m_viewId; }
 
   void onPointerLeave();
   void onPointerEvent(float x, float y, std::uint32_t button, bool pressed);
@@ -80,45 +71,33 @@ public:
   void onKeyEvent(std::uint32_t sym, std::uint32_t utf32, std::uint32_t modifiers, bool pressed, bool preedit);
 
   void onThemeChanged();
+  void setKeyboardLayoutName(std::string name);
+  void setOutputIdentifier(std::string id);
   [[nodiscard]] bool handleNavigationKey(std::uint32_t sym, std::uint32_t utf32, std::uint32_t modifiers);
   void requestLayout();
   void requestRedraw();
   void flushDeferredFrameRequests();
 
   void prepareFrame(std::uint32_t width, std::uint32_t height, bool needsLayout);
-  // Refreshes the wall-clock labels once per second. Returns true when their
-  // contents changed and a new layout is needed.
-  [[nodiscard]] bool updateClock();
-
-  void setOutputViewport(float x, float y, float width, float height);
-  void clearOutputViewport();
 
   [[nodiscard]] Node* sceneRoot() noexcept { return &m_root; }
   [[nodiscard]] bool animating() const noexcept { return m_animations.hasActive(); }
 
+  // Hosts using these callbacks must be destroyed before this view.
+  [[nodiscard]] greeter::WidgetActions widgetActions();
+  void setWidgetsActive(bool active);
+  void setWidgetImages(greeter::WidgetImageContext images, std::string error = {});
+  greeter::CpuRamDemand widgetMetricDemand() const;
+  void setWidgetMetrics(const greeter::SysmonSnapshot& snapshot);
+
 private:
-  void notifyStateChanged();
-  [[nodiscard]] bool pointerInViewport(float x, float y) const;
-  void syncScaledTypography();
   void layoutScene(std::uint32_t width, std::uint32_t height);
   void tryAuthenticate();
-  void handleGreetdResponse(const GreetdResponse& response);
-  void handleAuthMessage(const GreetdAuthMessage& message);
-  void postAuthResponse(const std::string& data);
-  // Disable the password field and login button while a request is in flight.
-  void syncAuthInteractivity();
-  void beginSessionStart();
-  void onAuthError(const GreetdError& error);
-  void reportGreetdTransportError(const GreetdError& error);
-  [[nodiscard]] bool resetAuthSession();
-  void clearPasswordInput();
-  void updateStatus(const std::string& text, bool isError);
-  void toggleUserMenu();
   void openUserMenu();
   void toggleSessionMenu();
-  void toggleSchemeMenu();
+  void toggleSchemeMenu(bool fromWidget = false);
   void closeMenus();
-  void closeMenusAndRestoreFocus();
+  void closeMenusAndRestoreFocus(bool restoreWidgetTrigger = false);
   // Password field while the password step is up, else null. Selector menus hand
   // focus back here so typing can resume without a manual Shift+Tab.
   [[nodiscard]] InputArea* menuReturnFocusTarget() const;
@@ -126,17 +105,23 @@ private:
   void selectScheme(std::size_t index);
   void runBackAction();
   void rebuildFocusRing();
-  void applySelectorBoxStyle(Box* box, const InputArea* area);
   void syncPanelSessionChrome();
   void syncPanelUserChrome();
-  [[nodiscard]] float measureIconSelectorWidth(Glyph* icon, Glyph* chevron) const;
-  void layoutSelector(Box* box, Glyph* icon, Glyph* chevron, InputArea* area, float x, float y, float w, float h);
   void layoutPanelUserSelector(float x, float y, float w, float h);
   void layoutPanelSessionSelector(float x, float y, float w, float h);
-  void layoutPowerButtons(float ox, float oy, float sw, float sh);
-  void
-  layoutClock(float ox, float oy, float sw, float sh, float panelX, float panelY, float panelWidth, float panelHeight);
   void commitImmediateFrame(bool layout);
+  void togglePowerMenu();
+  void closePowerMenu(bool restoreTriggerFocus = true);
+  void requestPowerAction(int action);
+  [[nodiscard]] bool widgetActionAvailable(greeter::WidgetAction action) const;
+  void activateWidgetAction(greeter::WidgetAction action, Node& source);
+  [[nodiscard]] bool liveWidgetInput(const InputArea* area) const;
+  void reconcileWidgetInput();
+  void appendWidgetFocusTargets();
+  void clearWidgetMenuTrigger();
+  [[nodiscard]] greeter::LayoutRect popupAnchor(const Node* native, greeter::WidgetAction action) const;
+  void layoutPowerMenu(float width, float height);
+  bool minimalLogin() const;
   void setFocusIndex(std::ptrdiff_t index);
   void syncFocusIndexFromFocused();
   [[nodiscard]] std::ptrdiff_t defaultFocusIndex() const;
@@ -157,9 +142,9 @@ private:
   void scrollSelectorMenu(int delta);
   void applyMenuHighlight();
   void buildMenu(
-      const std::vector<std::string>& names, std::size_t selected, Box* anchor, bool upward, bool rightAlign, int zBase,
-      Box*& panelOut, std::vector<Box*>& rows, std::vector<Label*>& labels, std::vector<InputArea*>& areas,
-      MenuScroll& scroll, std::function<void(std::size_t)> onSelect
+      const std::vector<std::string>& names, std::size_t selected, const greeter::LayoutRect& anchor, bool appearance,
+      bool upward, bool rightAlign, int zBase, Box*& panelOut, ContextMenuControl*& controlOut, MenuScroll& scroll,
+      const std::function<void(std::size_t)>& onSelect
   );
   void rebuildUserMenu();
   void refreshUserMenuRows();
@@ -172,20 +157,20 @@ private:
   void clearSchemeMenu();
   void enterPasswordStep(std::size_t userIndex);
   [[nodiscard]] bool handleUserMenuSearchKey(std::uint32_t sym, bool preedit);
-  void applyInitialUserSelection();
   void loadPreferences();
+  void syncWidgetLayer();
+  float measureDefaultClocks(Renderer& renderer, float width, float height);
+  void layoutDefaultClocks(const greeter::GreeterLayout& layout);
   void reconcileKeyboardFocus();
   [[nodiscard]] bool ownsInputArea(const InputArea* area) const;
   [[nodiscard]] bool showsUserDropdown() const noexcept;
-  void savePreferences() const;
-  void buildSchemeNames();
   void applyScheme(std::size_t schemeIndex);
   void applyConfiguredWallpaper();
   void clearWallpaperDisplay();
   [[nodiscard]] bool isSyncedScheme(std::size_t schemeIndex) const;
   [[nodiscard]] std::optional<std::size_t> findSchemeIndex(std::string_view name) const;
   void syncWallpaperTexture();
-  void syncHeaderUserAvatar(class Renderer& renderer, float size, float panelX, float panelWidth, float headerY);
+  void layoutUserAvatar(Renderer& renderer, float x, float y, float size);
 
   // Nodes unregister animations while being destroyed, so the manager must
   // outlive the entire scene tree (members are destroyed in reverse order).
@@ -193,87 +178,69 @@ private:
   Node m_root;
   GreeterWindow* m_window = nullptr;
   RenderContext* m_renderContext = nullptr;
-  GreetdClient* m_greetdClient = nullptr;
+  Renderer* m_renderer = nullptr;
   InputDispatcher m_inputDispatcher;
-  std::function<void(GreeterSurface*)> m_onStateChanged;
+  GreeterModel& m_model;
+  GreeterAuthController& m_auth;
+  const GreeterViewId m_viewId;
+  std::uint64_t m_credentialGeneration = 0;
+  std::optional<std::size_t> m_appliedScheme;
 
+  std::unique_ptr<GreeterLoginPanel> m_loginComponent;
+  std::unique_ptr<GreeterChrome> m_chromeComponent;
+  float m_sceneScale = 1.0F;
+  greeter::GreeterLayoutConfig m_layoutConfig;
+  std::optional<greeter::WidgetCollection> m_widgets;
+  greeter::WidgetLayer* m_widgetLayer = nullptr;
+  bool m_placeDefaultClocks = false;
+  Node* m_defaultClockGroup = nullptr;
+  greeter::WidgetHost* m_defaultTimeWidget = nullptr;
+  greeter::WidgetHost* m_defaultDateWidget = nullptr;
+  greeter::WidgetImageContext m_widgetImages;
+  std::string m_widgetImageError;
+  bool m_widgetsDirty = true;
+  bool m_widgetsActive = false;
+  std::string m_configDiagnosticText;
+  bool m_minimalLogin = false;
+  std::string m_keyboardLayout;
+  std::string m_outputIdentifier;
+  Label* m_sessionCaptionLabel = nullptr;
+  std::size_t m_userMenuVisibleRows = 8;
+  Label* m_userSecondaryLabel = nullptr;
+  Button* m_powerMenuButton = nullptr;
+  Button* m_suspendButton = nullptr;
+  Box* m_powerPanel = nullptr;
+  Label* m_powerTitle = nullptr;
+  RectNode* m_powerShadow = nullptr;
+  bool m_powerMenuOpen = false;
   WallpaperNode* m_wallpaper = nullptr;
-  RectNode* m_letterbox = nullptr;
-  Node* m_backdrop = nullptr;
-  float m_viewportX = 0.0f;
-  float m_viewportY = 0.0f;
-  float m_viewportWidth = 0.0f;
-  float m_viewportHeight = 0.0f;
-  bool m_outputViewportActive = false;
-  Node* m_brandPane = nullptr;
-  ImageNode* m_bottomBrandLogo = nullptr;
+  RectNode* m_backdrop = nullptr;
+  ImageNode* m_brandLogo = nullptr;
   Glyph* m_headerUserGlyph = nullptr;
   ImageNode* m_headerUserAvatar = nullptr;
-  Label* m_brandTitleLabel = nullptr;
-  Label* m_brandSubtitleLabel = nullptr;
-  Label* m_formSubtitleLabel = nullptr;
-  Node* m_panelDivider = nullptr;
+  Label* m_identityLabel = nullptr;
+  RectNode* m_panelDivider = nullptr;
   Box* m_loginPanel = nullptr;
   Box* m_userSelectBox = nullptr;
-  Glyph* m_userSelectIcon = nullptr;
   Label* m_userSelectLabel = nullptr;
   Glyph* m_userSelectGlyph = nullptr;
   InputArea* m_userSelectArea = nullptr;
   Box* m_sessionSelectBox = nullptr;
-  Glyph* m_sessionSelectIcon = nullptr;
   Label* m_sessionSelectLabel = nullptr;
   Glyph* m_sessionSelectGlyph = nullptr;
   InputArea* m_sessionSelectArea = nullptr;
-  Box* m_schemeSelectBox = nullptr;
-  Glyph* m_schemeSelectIcon = nullptr;
-  Label* m_schemeSelectLabel = nullptr;
-  Glyph* m_schemeSelectGlyph = nullptr;
+  Button* m_schemeSelectButton = nullptr;
   InputArea* m_schemeSelectArea = nullptr;
   Input* m_passwordField = nullptr;
   Button* m_loginButton = nullptr;
-  Button* m_backButton = nullptr;
   Label* m_statusLabel = nullptr;
   RectNode* m_configErrorBanner = nullptr;
   Label* m_configErrorHeading = nullptr;
   Label* m_configErrorLabel = nullptr;
-  Label* m_clockTimeLabel = nullptr;
-  Label* m_clockDateLabel = nullptr;
   Button* m_shutdownButton = nullptr;
   Button* m_rebootButton = nullptr;
   Button* m_firmwareButton = nullptr;
-  bool m_canRebootToFirmware = false;
 
-  bool m_allowEmptyPassword = false;
-
-  // greetd replies in request order, so m_pendingReplies (a FIFO of these) tells
-  // which request each reply answers.
-  enum class AuthRequest {
-    CreateSession,
-    PostAuthData,
-    StartSession,
-    Cancel,
-  };
-
-  [[nodiscard]] bool awaitingReply() const noexcept { return !m_pendingReplies.empty(); }
-
-  std::string m_username;
-  std::string m_password;
-  std::string m_status;
-  bool m_statusIsError = false;
-  bool m_authenticating = false;
-  bool m_greetdUnavailable = false;
-  bool m_sharedAuthBlocked = false;
-  bool m_authSessionStarted = false;
-  bool m_authCancelRequested = false;
-  bool m_secretPromptWaiting = false; // greetd wants secret input from the user
-  bool m_hasPendingResponse = false;  // user-supplied input armed for next prompt
-  std::string m_pendingResponse;
-  std::deque<AuthRequest> m_pendingReplies;
-  std::function<void()> m_onExitRequested;
-  std::function<bool()> m_onUserSelectionRequested;
-  std::function<bool(GreeterSurface*)> m_onAuthBeginRequested;
-  std::function<void(GreeterSurface*)> m_onAuthEnded;
-  std::function<void(const GreetdError&)> m_onGreetdTransportError;
   TextureHandle m_brandLogoTexture{};
   TextureHandle m_headerAvatarTexture{};
   TextureHandle m_wallpaperTexture{};
@@ -288,19 +255,6 @@ private:
   WallpaperSpanParams m_wallpaperSpanParams;
   bool m_wallpaperDirty = false;
   bool m_hasWallpaper = false;
-  bool m_hideLogo = false;
-  // UI element positioning: "hidden", "bottom-left", "bottom-right", "top-left", "top-right"
-  std::string m_powerButtonsPosition;
-  std::string m_schemeSelectorPosition;
-  bool m_clockEnabled = true;
-  std::string m_clockPosition = "above-panel";
-  std::string m_clockTimeFormat = "{:%H:%M}";
-  std::string m_clockDateFormat = "%A, %x";
-  float m_clockTimeFontSize = 48.0f;
-  float m_clockDateFontSize = 14.0f;
-  std::optional<std::int64_t> m_lastClockSecond;
-  std::chrono::steady_clock::time_point m_lastAnimTick{};
-  bool m_animTickInitialized = false;
   bool m_inInputDispatch = false;
   bool m_inLayout = false;
   bool m_deferredLayoutRequest = false;
@@ -316,16 +270,9 @@ private:
   bool m_initialFocusDone = false;
   bool m_isKeyboardOwner = false;
 
-  std::vector<std::string> m_users;
-  std::vector<uid_t> m_userUids;
-  std::vector<std::string> m_userIconPaths;
-  std::vector<greeter::SessionOption> m_sessions;
-  std::size_t m_selectedUser = 0;
-  std::size_t m_selectedSession = 0;
   bool m_userMenuOpen = false;
   bool m_sessionMenuOpen = false;
   bool m_schemeMenuOpen = false;
-  bool m_passwordVisible = false;
   Box* m_userMenuPanel = nullptr;
   SearchField* m_userMenuSearchField = nullptr;
   Label* m_userMenuEmptyLabel = nullptr;
@@ -341,19 +288,16 @@ private:
   std::vector<Label*> m_userMenuLabels;
   std::vector<InputArea*> m_userMenuAreas;
   std::vector<Box*> m_userMenuRows;
-  std::vector<Label*> m_sessionMenuLabels;
-  std::vector<InputArea*> m_sessionMenuAreas;
-  std::vector<Box*> m_sessionMenuRows;
+  ContextMenuControl* m_sessionMenuControl = nullptr;
   Box* m_schemeMenuPanel = nullptr;
-  std::vector<Label*> m_schemeMenuLabels;
-  std::vector<InputArea*> m_schemeMenuAreas;
-  std::vector<Box*> m_schemeMenuRows;
-  std::vector<std::string> m_schemeNames;
-  std::size_t m_selectedScheme = 0;
+  ContextMenuControl* m_schemeMenuControl = nullptr;
+  std::function<void()> m_pendingMenuActivation;
   std::optional<GreeterSyncedAppearance> m_syncedAppearance;
   std::optional<GreeterWallpaperAppearance> m_wallpaperAppearance;
+  std::shared_ptr<void> m_widgetInputLifetime = std::make_shared<int>(0);
+  InputArea* m_widgetMenuTrigger = nullptr;
+  greeter::WidgetAction m_widgetMenuAction = greeter::WidgetAction::None;
+  bool m_widgetFocusRecovery = false;
 
-  void loadUsers();
-  void loadSessions();
   void refreshSelectionLabels();
 };
