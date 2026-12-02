@@ -66,6 +66,11 @@ backend output change. Check the display's power, cable, dock, and adapter if
 it never acquires a mode. An explicit output pin still limits the greeter to
 the selected display; remove the pin to allow another connected display.
 
+If the compositor logs `display GPU unavailable, retry`, another process held
+DRM master on a GPU with a connected display when the greeter started. The
+compositor retries for about 10 seconds, then starts on the GPUs it could open.
+To find the holder, run `sudo fuser -v /dev/dri/card*` from another VT.
+
 ### Intel eDP stays black until a VT switch
 
 If the compositor log shows a successful output modeset and first frame, but an

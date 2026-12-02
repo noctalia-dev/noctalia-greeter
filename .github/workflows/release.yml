@@ -6,77 +6,44 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  verify:
+    uses: ./.github/workflows/verify-release-tag.yml
+
   release:
+    needs: verify
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
-      - name: Check out release tag
-        uses: actions/checkout@v6
+      - name: Check out verified release commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          fetch-depth: 0 # release notes need full history and tags
-
-      - name: Validate release tag
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          bash scripts/validate-release-version VERSION "$RELEASE_TAG"
-
-      - name: Create release archive
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          mkdir -p ../noctalia-greeter-release
-          rsync -a \
-            --exclude='.git' \
-            --exclude='.github' \
-            --exclude='result*' \
-            ./ ../noctalia-greeter-release/
-          tar -C .. -czf "noctalia-greeter-${RELEASE_TAG}.tar.gz" noctalia-greeter-release/
-          cp "noctalia-greeter-${RELEASE_TAG}.tar.gz" noctalia-greeter-latest.tar.gz
-
-      - name: Generate release notes
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          # Prefer the previous tag on the same history; otherwise the most recent other tag.
-          prev_tag=$(git describe --tags --abbrev=0 "${RELEASE_TAG}^" 2>/dev/null || true)
-          if [[ -z "$prev_tag" ]]; then
-            prev_tag=$(git tag --sort=-version:refname | grep -vxF "$RELEASE_TAG" | head -n1 || true)
-          fi
-          if [[ -z "$prev_tag" ]]; then
-            range="$RELEASE_TAG"
-            since_label="project start"
-          else
-            range="${prev_tag}..${RELEASE_TAG}"
-            since_label="$prev_tag"
-          fi
-          {
-            printf '# Release %s\n\n' "$RELEASE_TAG"
-            printf '## Changes since %s\n\n' "$since_label"
-            git log "$range" --pretty=format:"- %s ([%h](https://github.com/${GITHUB_REPOSITORY}/commit/%H)) by %an"
-            printf '\n'
-          } > release_notes.md
+          ref: ${{ needs.verify.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
+          VERIFIED_TAG_OBJECT: ${{ needs.verify.outputs.tag_object }}
         run: |
           set -euo pipefail
-          assets=("noctalia-greeter-${RELEASE_TAG}.tar.gz" noctalia-greeter-latest.tar.gz)
+          remote_tag=$(git ls-remote --exit-code --refs origin "refs/tags/$RELEASE_TAG")
+          if [[ "$remote_tag" != "$VERIFIED_TAG_OBJECT"$'\t'"refs/tags/$RELEASE_TAG" ]]; then
+            printf 'Release tag changed after signature verification.\n' >&2
+            exit 1
+          fi
           if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
-            printf 'GitHub release %s already exists; refreshing assets only.\n' "$RELEASE_TAG"
-            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+            printf 'GitHub release %s already exists.\n' "$RELEASE_TAG"
             exit 0
           fi
-          gh release create "$RELEASE_TAG" --verify-tag --notes-file release_notes.md "${assets[@]}"
+          gh release create "$RELEASE_TAG" --verify-tag --generate-notes

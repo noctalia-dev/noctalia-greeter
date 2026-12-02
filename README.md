@@ -51,6 +51,9 @@ manager. If no package is available, use the separate
 **[source-build guide](docs/user/building-from-source.md)** (C++23, Meson >= 1.1; shared UI and widget libraries bundled in `lib/` and `desktop-widgets/`), then return to the
 main installation flow.
 
+On Arch Linux, install `noctalia-greeter` from Extra or `noctalia-greeter-git`
+from the AUR.
+
 After installation:
 
 - [Configure the greeter](docs/user/configuration.md)
@@ -77,6 +80,8 @@ It is **not** a desktop shell or compositor replacement.
 ## 🤝 Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for contributor guidance.
+
+See [MAINTAINERS.md](MAINTAINERS.md) for trusted release signers and the signature policy.
 
 ---
 

@@ -46,20 +46,18 @@ Bump the single line in [`VERSION`](VERSION) before tagging `v<VERSION>`.
 Meson, Nix, `--version`/`-v`, and startup logs read that release version.
 Git checkouts additionally report `git describe --tags --always --dirty=-dirty
 --abbrev=12`; Meson refreshes this during builds. Source archives and builds
-without Git omit the revision from the display label. The release and AUR
-workflows check their tag against `VERSION` before publishing or updating a
-package.
+without Git omit the revision from the display label. The release verifier
+checks the tag against `VERSION` from the signed commit. Older tags with a literal
+Meson project version remain supported.
 
 Pushing a matching `v<VERSION>` tag runs the GitHub Release workflow, following
-Noctalia's release process. It generates commit-based release notes and attaches
-two source archives: `noctalia-greeter-v<VERSION>.tar.gz` and
-`noctalia-greeter-latest.tar.gz`. Both contain the same source tree under
-`noctalia-greeter-release/`, including `VERSION`, the vendored `lib/` and `desktop-widgets/`, assets,
-licenses and Nix definitions. Git metadata, GitHub workflow files and Nix build
-result links are excluded. These are source archives, not prebuilt binaries.
-Rerunning the workflow for an existing release refreshes its assets and preserves
-its release notes. The existing AUR update workflow continues to run separately
-on version tags. Existing tags are not automatically backfilled with releases.
+Noctalia's release process. It verifies the maintainer's OpenPGP tag signature,
+then creates a GitHub release with generated notes. Source archives are the
+standard downloads provided by GitHub; the workflow uploads no custom archives
+or binaries. Rerunning the workflow preserves an existing release. Stable Arch
+packages are maintained in Extra; the `-git` AUR package tracks development
+snapshots independently. Existing tags are not automatically backfilled with
+releases.
 
 The Noctalia UI core (`lib/`) and desktop-widget library (`desktop-widgets/`)
 are local source mirrors. Builds never fetch either library or require a sibling
