@@ -133,7 +133,7 @@ python3 .github/workflows/scripts/verify_release_tag.py check-policy --policy .
 
 This step enforces tag signatures. Archive signing remains separate under the policy in `MAINTAINERS.md`.
 
-The AUR update workflow uses the same verification job and rechecks the remote tag object before pushing package changes. Both tag pushes and manual runs must target the signed release tag. A manual rerun can be started with `gh workflow run update-aur-package.yml --ref vX.Y.Z`. Its existing AUR SSH credential is used only for package publication.
+Arch Linux's stable `noctalia-greeter` package is maintained in the official Extra repository. Development snapshots remain available as `noctalia-greeter-git` in the AUR; see the [installation guide](docs/user/installation.md#arch-linux).
 
 ## Pull request process
 

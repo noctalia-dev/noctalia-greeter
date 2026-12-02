@@ -27,7 +27,8 @@ Sections 3–6 assume systemd. With another init system, configure greetd in
 section 3, then skip to [Other init systems](#other-init-systems).
 
 :::note[Package ownership]
-The Noctalia team maintains the source build, project flake, and AUR packages.
+The Noctalia team maintains the source build, project flake, and
+`noctalia-greeter-git` AUR package.
 Distribution packages and packages from other repositories follow their
 maintainers' own packaging processes. Review a third-party repository before
 installing from it.
@@ -40,11 +41,9 @@ Use one of the package options below. After it finishes, continue to
 
 ### Arch Linux
 
-Tagged releases are moving from the AUR to Arch Linux's official Extra
-repository. During the transition, the package is in `extra-testing`; check the
-[package status](https://archlinux.org/packages/?name=noctalia-greeter) for its
-current repository. Once it is available in your enabled repositories, install it
-with:
+Tagged releases are available from Arch Linux's official
+[Extra repository](https://archlinux.org/packages/extra/x86_64/noctalia-greeter/).
+Install the stable package with:
 
 ```sh
 sudo pacman -Syu noctalia-greeter

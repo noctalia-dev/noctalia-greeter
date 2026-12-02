@@ -10,7 +10,6 @@ on:
       - '.github/workflows/release-signing.yml'
       - '.github/workflows/scripts/verify_release_tag.py'
       - '.github/workflows/verify-release-tag.yml'
-      - '.github/workflows/update-aur-package.yml'
   pull_request:
     paths:
       - 'MAINTAINERS.md'
@@ -19,7 +18,6 @@ on:
       - '.github/workflows/release-signing.yml'
       - '.github/workflows/scripts/verify_release_tag.py'
       - '.github/workflows/verify-release-tag.yml'
-      - '.github/workflows/update-aur-package.yml'
 
 permissions:
   contents: read

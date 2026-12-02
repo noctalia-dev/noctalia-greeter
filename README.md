@@ -47,6 +47,9 @@ manager. If no package is available, use the separate
 **[source-build guide](docs/user/building-from-source.md)**, then return to the
 main installation flow.
 
+On Arch Linux, install `noctalia-greeter` from Extra or `noctalia-greeter-git`
+from the AUR.
+
 After installation:
 
 - [Configure the greeter](docs/user/configuration.md)
