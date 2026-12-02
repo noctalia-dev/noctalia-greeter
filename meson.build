@@ -30,6 +30,11 @@ endif
 
 subdir('data/deployment')
 
+_deployment_paths = configuration_data()
+_deployment_paths.set_quoted('DEPLOYMENT_CONFIG', _deployment_config)
+_deployment_paths.set_quoted('DEPLOYMENT_STATE', _deployment_state)
+configure_file(input: 'src/greeter/deployment_paths.h.in', output: 'greeter_deployment_paths.h', configuration: _deployment_paths)
+
 wayland_client_dep = dependency('wayland-client')
 wayland_protos_dep = dependency('wayland-protocols')
 xkbcommon_dep      = dependency('xkbcommon')
@@ -317,12 +322,13 @@ installed_polkit_policy = configure_file(
   install_dir: get_option('datadir') / 'polkit-1' / 'actions',
 )
 
-# Optional systemd/opentmpfiles drop-in (hardcoded greeter:greeter).
-# Portable installs should run setup_greeter_system.sh in postinst instead.
-install_data(
-  'data/tmpfiles.d/noctalia-greeter.conf',
-  install_dir: get_option('prefix') / 'lib' / 'tmpfiles.d',
-)
+# Optional legacy state rule; managed profiles supply explicit account/group declarations.
+if get_option('legacy_tmpfiles') and not get_option('deployment_profile')
+  install_data(
+    'data/tmpfiles.d/noctalia-greeter.conf',
+    install_dir: get_option('prefix') / 'lib' / 'tmpfiles.d',
+  )
+endif
 
 noctalia_greeter_compositor_executable = executable('noctalia-greeter-compositor',
   sources: files(
@@ -458,6 +464,19 @@ greeter_customization_sync_test = executable(
   build_by_default: false,
 )
 test('greeter-customization-sync', greeter_customization_sync_test)
+
+managed_deployment_test = executable('managed-deployment-test',
+  sources: _apply_appearance_support_sources + files('tests/managed_deployment_test.cpp'),
+  dependencies: [nlohmann_dep, tomlplusplus_dep, noctalia_ui_codecs_dep],
+  include_directories: _greeter_tools_inc,
+  cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow',
+    '-DNOCTALIA_GREETER_DEPLOYMENT_CONFIG="/tmp/noctalia-managed-test.toml"',
+    '-DNOCTALIA_GREETER_DEPLOYMENT_STATE="/tmp/noctalia-managed-test-state"'],
+  build_by_default: false,
+)
+test('managed-deployment', find_program('sh'),
+  args: [meson.project_source_root() / 'tests/system_preparation_test.sh', managed_deployment_test],
+)
 
 config_preservation_test = executable(
   'config-preservation-test',

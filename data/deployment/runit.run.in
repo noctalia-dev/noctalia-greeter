@@ -1,4 +1,5 @@
 #!/bin/sh
 set -eu
 exec 2>&1
+@RUNIT_DEPENDENCIES@
 exec @LAUNCHER_SH@

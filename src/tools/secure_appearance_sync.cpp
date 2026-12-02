@@ -1215,6 +1215,11 @@ namespace greeter::secure_sync {
     ::unsetenv(kGreeterUserEnv);
     ::unsetenv("GREETD_CONFIG");
 
+    // Discard caller paths and pin this operation even when the package's ordinary
+    // deployment uses a custom state directory. The constrained destination never changes.
+    if (::setenv(appearance::kSyncedDataDirEnv, appearance::kDefaultSyncedDataDir, 1) != 0)
+      return setErrnoError("failed to select the fixed sync destination", errorOut);
+
     UniqueFd syncLock;
     if (!acquireSyncLock(syncLock, errorOut)) {
       return false;
@@ -1272,6 +1277,9 @@ namespace greeter::secure_sync {
     if (!resolveTargetAccount(appearance::syncedDataDirectory(), target, errorOut)) {
       return false;
     }
+    if (std::string_view(appearance::kDeploymentGreetdConfig).size() != 0
+        && !resolveDataDirOwnership(appearance::syncedDataDirectory(), errorOut))
+      return false;
 
     UniqueFd callerStaging;
     uid_t callerUid = 0;

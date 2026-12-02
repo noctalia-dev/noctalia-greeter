@@ -11,8 +11,9 @@ find_session_bin() {
   local candidate
   for candidate in \
     "${NOCTALIA_GREETER_SESSION_BIN:-}" \
-    /usr/bin/noctalia-greeter-session \
+    "${script_dir}/../../bin/noctalia-greeter-session" \
     /usr/local/bin/noctalia-greeter-session \
+    /usr/bin/noctalia-greeter-session \
     "${script_dir}/noctalia-greeter-session" \
     "${script_dir}/../build/noctalia-greeter-session"; do
     if [[ -n "${candidate}" && -x "${candidate}" ]]; then
@@ -30,10 +31,11 @@ find_apply_appearance() {
   local candidate
   for candidate in \
     "${NOCTALIA_GREETER_APPLY_APPEARANCE:-}" \
-    /usr/bin/noctalia-greeter-apply-appearance \
-    /usr/local/bin/noctalia-greeter-apply-appearance \
+    "${script_dir}/../../bin/noctalia-greeter-apply-appearance" \
     "${script_dir}/../build/noctalia-greeter-apply-appearance" \
-    "${script_dir}/../build-user/noctalia-greeter-apply-appearance"; do
+    "${script_dir}/../build-user/noctalia-greeter-apply-appearance" \
+    /usr/local/bin/noctalia-greeter-apply-appearance \
+    /usr/bin/noctalia-greeter-apply-appearance; do
     if [[ -n "${candidate}" && -x "${candidate}" ]]; then
       echo "${candidate}"
       return 0
@@ -61,21 +63,16 @@ resolve_greeter_user() {
   echo "greeter"
 }
 
-# Portable state-dir setup (OpenRC, runit, systemd, …). Prefer this over
-# tmpfiles alone — it uses the real greetd session user, not a hardcoded name.
-# Logging defaults to syslog via the greeter; do not create a log file here.
+# Use the same ensure-only state initializer as service startup. Account
+# provisioning and deliberate ownership migration belong to the administrator.
 ensure_greeter_paths() {
   local greeter_user="${1:-greeter}"
-  local state_dir="${NOCTALIA_GREETER_STATE_DIR:-/var/lib/noctalia-greeter}"
-
-  mkdir -p "${state_dir}"
-  chmod 0750 "${state_dir}"
-
-  if id -u "${greeter_user}" >/dev/null 2>&1; then
-    chown -R "${greeter_user}:${greeter_user}" "${state_dir}"
-  else
-    echo "warn: user '${greeter_user}' does not exist yet; skipping path chown." >&2
+  local helper
+  if ! helper="$(find_apply_appearance)"; then
+    echo "error: noctalia-greeter-apply-appearance not found; build/install first." >&2
+    return 1
   fi
+  GREETER_USER="${greeter_user}" "${helper}" --setup-system
 }
 
 greetd_service_command() {

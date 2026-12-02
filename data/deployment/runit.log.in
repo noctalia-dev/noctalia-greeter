@@ -1,0 +1,2 @@
+#!/bin/sh
+exec @LOGGER_SH@ -t noctalia-greeter

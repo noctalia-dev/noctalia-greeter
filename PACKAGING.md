@@ -222,43 +222,71 @@ initialization steps in the [installation guide](docs/user/installation.md#initi
 
 Do **not** put environment assignments inside greetd TOML (`FOO=1 /path/...` is invalid). Use a plain path, or `env FOO=1 /path/...` in `command` if needed.
 
-### Generate a deployment profile
+### Managed deployment
 
-An opt-in build target generates packaging artifacts under
-`build/data/deployment/`: a greetd config, account/state declarations, an exec
-launcher and systemd/OpenRC/runit/dinit service templates. It does not install
-services. The installed `noctalia-greeter-prepare` validates the selected config,
-account/primary group, VT, PAM policy files, binaries and assets before creating
-missing state. It preserves existing files and declarative symlinks, reports
-ownership conflicts, and never creates accounts or edits PAM. Both PAM roles
-must be explicit in the managed config; the command must directly select the
-installed session wrapper. The legacy `--setup-system` entrypoint uses the same
-ensure-only state initialization without deployment preflight.
-The OpenRC artifact is `noctalia-greeter`; `noctalia-greeter.run` is the runit
-service directory's `run` script.
+Select the greeter account and its **actual primary group** explicitly. A managed
+build uses its dedicated greetd config for helper account lookup, including
+calls outside the service environment. It never falls back to another config,
+state owner or familiar account name. Keep the default state directory unless
+your package also configures the shell's authenticated custom-directory sync.
 
 ```sh
-meson configure build -Ddeployment_profile=true \
-  -Ddeployment_user=ACCOUNT -Ddeployment_group=PRIMARY_GROUP
-meson compile -C build deployment-profile
+meson setup build --prefix=/usr --sysconfdir=/etc \
+  -Ddeployment_profile=true \
+  -Ddeployment_user=ACCOUNT -Ddeployment_group=PRIMARY_GROUP \
+  -Ddeployment_init=systemd -Ddeployment_service_dir=/usr/lib/systemd/system
 ```
 
-Use the intended account's actual primary group. Accounts are reused by default;
-set `deployment_create_account=true` only when your package owns provisioning.
-Meson installation directories determine paths; override `deployment_greetd`,
-`deployment_config`, `deployment_state_dir`, `deployment_vt` and the two
-`deployment_*pam_service` options to match your package. `deployment_openrc_run`
-selects the OpenRC interpreter; `deployment_openrc_dependencies` and
-`deployment_dinit_dependencies` select native prerequisites. The optional
-tmpfiles fragment uses creation-only mode/ownership markers and requires an
-implementation supporting that syntax.
+`deployment_init` selects exactly one integration; `none` generates artifacts
+without installing a service/config. `deployment_service_dir` is required when
+installing an integration. Use the platform's native directory:
 
-For deployment preflight, run the generated launcher's preparation command as
-root, with the intended `NOCTALIA_GREETER_STATE_DIR`. PAM lookup checks the build's
-sysconfdir, `/etc/pam.d` and `/usr/lib/pam.d`; repeated `--pam-dir PATH` options
-replace that search list for other policy locations. Preflight checks policy
-presence, not authentication or session registration. These templates are build
-artifacts and are not installed as native services.
+| Init | Installed service relative to that directory | Logging / prerequisites |
+| --- | --- | --- |
+| systemd | `noctalia-greeter.service` | Journal; `deployment_systemd_dependencies` supplies required units. |
+| OpenRC | `noctalia-greeter` | Syslog via `deployment_logger`; `deployment_openrc_dependencies` supplies `need` services. |
+| runit | `noctalia-greeter/{run,finish,log/run}` | Syslog via `deployment_logger`; `deployment_runit_dependencies` lists absolute paths of already enabled prerequisite services, checked with `sv`. |
+| dinit | `noctalia-greeter` | Native log buffer; `deployment_dinit_dependencies` supplies required services. |
+
+Installation adds the common launcher under Meson's `libexecdir` and creates
+`<sysconfdir>/greetd/noctalia-greeter.toml` only if missing. It preserves existing
+files and symlinks and never enables, starts or restarts services. Mark that
+config as a preserved configuration file in your package manager too. Keep one
+selected display manager and coordinate its VT/getty policy through the native
+platform mechanism; runit service-directory roots and dinit search paths vary.
+
+Override `deployment_greetd`, `deployment_config`, `deployment_state_dir`,
+`deployment_vt` and the two `deployment_*pam_service` values as needed.
+`deployment_openrc_run`, `deployment_logger` and `deployment_runit_sv` select
+native executable paths. `deployment_pam_dirs` replaces the preparation helper's
+PAM lookup directories. Without it, lookup uses the build's sysconfdir,
+`/etc/pam.d` and `/usr/lib/pam.d`. No distro or init detection occurs.
+
+Package hooks must:
+
+- Depend on the platform's greetd account provider, or provision a missing
+  package-owned disabled account using native account hooks. Preserve existing
+  account properties; report unrelated name collisions. Never delete shared
+  accounts or state on removal.
+- Supply both greetd PAM roles through the platform's reviewed policy, plus its
+  D-Bus, session/runtime and seat/device prerequisites. Preparation checks policy
+  presence, not successful login. Do not run `setup_greeter_system.sh` or its
+  generic PAM patcher from normal package hooks.
+- Run the generated launcher's `--prepare-only` mode after account/config/PAM
+  installation to initialize missing state without starting greetd. The same
+  preparation runs at service startup; ownership conflicts require explicit
+  migration. Declare prerequisite services using the inputs above; runit checks
+  their readiness without starting or enabling them.
+
+Optional `deployment_sysusers_dir` installs an account declaration only when
+`deployment_create_account=true`; use that flag only for an account your package
+owns. `deployment_tmpfiles_dir` installs a creation-only state rule for a
+compatible tmpfiles implementation. Neither tool is required for shared setup.
+Managed builds omit the legacy hardcoded state rule. NixOS packages use
+`legacy_tmpfiles=false` and retain the existing declarative greetd/module route.
+
+Native installation is opt-in. Validate the package's actual init, PAM/session,
+seat and activation integration in a booted VM before shipping it.
 
 ## Greeter session user resolution
 
@@ -282,46 +310,24 @@ Greetd config parsing looks for a session block whose `command` contains
 `noctalia-greeter`, then falls back to `[default_session].user`. This is a
 small hand parser, not full TOML.
 
-### What packagers should do
+### Existing custom integrations
 
-Create the state dir with mode `0750` and ownership matching the account
-greetd uses for the greeter session. Use the distribution's tmpfiles hook or
-an appropriate installation script. Once ownership is correct, step 2 wins
-and tools do not need to read greetd config at all. This covers distros where
-greetd's live config is not `/etc/greetd/config.toml`.
+Without a managed profile, the legacy resolution order above remains available.
+Provision the selected account first, then initialize missing state with its
+actual primary group; the helper does not change existing ownership or PAM:
 
 ```sh
-# Example postinst fragment (adjust user and paths)
-greeter_user=greeter
-greeter_group=$(id -gn "${greeter_user}")
-state_dir=/var/lib/noctalia-greeter
-install -d -m 0750 -o "${greeter_user}" -g "${greeter_group}" "${state_dir}"
+GREETER_USER=ACCOUNT /usr/bin/noctalia-greeter-apply-appearance --setup-system
 ```
 
-To initialize `greeter.toml` and `sync.toml` or migrate legacy state, use the
-installed helper as root. Pass the intended account explicitly when changing
-users, because an existing state-directory owner takes precedence over greetd
-configuration:
-
-```sh
-GREETER_USER=greeter /usr/bin/noctalia-greeter-apply-appearance --setup-system
-```
-
-**First install / greenfield:** ownership cannot work until the directory exists
-and is chowned. Bootstrap uses greetd config (step 3) or `GREETER_USER`. We do
-not try to discover greetd's config path from systemd units or other heuristics;
-that is fragile and still misses custom layouts.
-
-| Situation | Approach |
-|---|---|
-| Normal packaged install | Use distro tmpfiles hooks or create state with the correct owner in an installation script |
-| Nonstandard greetd config location | Set `GREETER_USER` for setup/sync tools, or `GREETD_CONFIG` if the file path is known |
-| Manual state initialization | Run `noctalia-greeter-apply-appearance --setup-system` after configuring the account and ownership |
-| NixOS | [`nix/nixos-module.nix`](nix/nixos-module.nix) wires user, tmpfiles, and greetd `command` |
+Pass `GREETD_CONFIG` for a nonstandard legacy config location. For managed builds,
+account/config environment overrides must agree with the package-selected
+configuration. Existing ownership conflicts need deliberate migration.
 
 ### tmpfiles.d
 
-Meson installs `lib/tmpfiles.d/noctalia-greeter.conf`, which creates
+Non-managed builds with `legacy_tmpfiles=true` install
+`lib/tmpfiles.d/noctalia-greeter.conf`, which creates
 `/var/lib/noctalia-greeter` with mode `0750` as `greeter:greeter`. Distributions
 with tmpfiles integration can apply it during installation and at boot.
 It **hardcodes** the `greeter` user and does not initialize configuration files.

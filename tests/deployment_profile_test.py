@@ -170,19 +170,20 @@ class ProfileTests(unittest.TestCase):
             'with open(os.environ["PROFILE_EVENTS"], "a") as output:\n'
             f'    output.write(json.dumps({{"event": {event!r}, "args": sys.argv[1:], '
             '"pid": os.getpid(), "config": os.environ.get("GREETD_CONFIG"), '
+            '"user": os.environ.get("GREETER_USER"), '
             '"state": os.environ.get("NOCTALIA_GREETER_STATE_DIR")}) + "\\n")\n'
             f'sys.exit(int(os.environ.get("PREPARE_EXIT", "0")) if {event!r} == "prepare" else 0)\n'
         )
         binary.chmod(0o755)
 
-    def run_launcher(self, prepare_exit: int = 0) -> tuple[int, int, list[dict]]:
+    def run_launcher(self, prepare_exit: int = 0, prepare_only: bool = False) -> tuple[int, int, list[dict]]:
         self.install_stub('prepare', 'prepare')
         self.install_stub('greetd', 'greetd')
         result = self.generate()
         self.assertEqual(result.returncode, 0, result.stderr)
         events = self.directory / 'events.jsonl'
         process = subprocess.Popen(
-            ['sh', str(self.output / 'noctalia-greeter-start')],
+            ['sh', str(self.output / 'noctalia-greeter-start')] + (['--prepare-only'] if prepare_only else []),
             env=os.environ | {'PROFILE_EVENTS': str(events), 'PREPARE_EXIT': str(prepare_exit)},
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
@@ -204,6 +205,52 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(event['config'], self.values['config'])
             self.assertEqual(event['state'], self.values['state-dir'])
 
+    def test_prepare_only_never_starts_greetd(self) -> None:
+        code, _, events = self.run_launcher(prepare_only=True)
+        self.assertEqual(code, 0)
+        self.assertEqual([event['event'] for event in events], ['prepare'])
+
+    def test_legacy_state_hook_uses_the_same_ensure_only_helper(self) -> None:
+        if not shutil.which('bash'):
+            self.skipTest('the advanced source-install helper requires Bash')
+        self.install_stub('prepare', 'prepare')
+        events = self.directory / 'hook-events.jsonl'
+        state = Path(self.values['state-dir'])
+        state.mkdir(mode=0o700)
+        before = state.stat()
+        result = subprocess.run(['bash', '-c', 'source "$1"; ensure_greeter_paths "$2"',
+                                 'sh', str(ROOT / 'scripts/greetd_setup_lib.sh'), '_site-greeter'],
+                                env=os.environ | {'PROFILE_EVENTS': str(events),
+                                    'NOCTALIA_GREETER_APPLY_APPEARANCE': self.values['prepare'],
+                                    'NOCTALIA_GREETER_STATE_DIR': str(state)}, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        event = json.loads(events.read_text())
+        self.assertEqual(event['args'], ['--setup-system'])
+        self.assertEqual(event['user'], '_site-greeter')
+        after = state.stat()
+        self.assertEqual((before.st_uid, before.st_gid, before.st_mode, before.st_ctime_ns),
+                         (after.st_uid, after.st_gid, after.st_mode, after.st_ctime_ns))
+
+    def test_installed_source_helpers_prefer_their_own_prefix(self) -> None:
+        if not shutil.which('bash'):
+            self.skipTest('the advanced source-install helper requires Bash')
+        prefix = self.directory / 'custom-prefix'
+        library = prefix / 'share/noctalia-greeter/greetd_setup_lib.sh'
+        library.parent.mkdir(parents=True)
+        shutil.copy(ROOT / 'scripts/greetd_setup_lib.sh', library)
+        for name in ('noctalia-greeter-session', 'noctalia-greeter-apply-appearance'):
+            binary = prefix / 'bin' / name
+            binary.parent.mkdir(exist_ok=True)
+            binary.write_text('#!/bin/sh\nexit 0\n')
+            binary.chmod(0o755)
+        environment = dict(os.environ)
+        for variable in ('NOCTALIA_GREETER_SESSION_BIN', 'NOCTALIA_GREETER_APPLY_APPEARANCE'):
+            environment.pop(variable, None)
+        result = subprocess.run(['bash', '-c', 'source "$1"; find_session_bin; find_apply_appearance',
+                                 'sh', str(library)], env=environment, capture_output=True, text=True, check=True)
+        self.assertEqual([Path(value).resolve() for value in result.stdout.splitlines()],
+                         [prefix / 'bin/noctalia-greeter-session', prefix / 'bin/noctalia-greeter-apply-appearance'])
+
     def test_failed_preparation_does_not_start_greetd(self) -> None:
         code, _, events = self.run_launcher(37)
         self.assertEqual(code, 37)
@@ -223,6 +270,7 @@ class MesonProfileTests(unittest.TestCase):
         shutil.copytree(TEMPLATES, self.source / 'data/deployment')
         (self.source / 'tools').mkdir()
         shutil.copy(GENERATOR, self.source / 'tools')
+        shutil.copy(ROOT / 'tools/install-deployment-config.py', self.source / 'tools')
         self.build = self.directory / 'build'
 
     def command(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -256,6 +304,78 @@ class MesonProfileTests(unittest.TestCase):
                               '-Ddeployment_profile=true', check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('explicit deployment_user and deployment_group', result.stdout)
+
+    def test_native_installations_preserve_config_and_remain_disabled(self) -> None:
+        for native, service_name in (
+            ('systemd', 'noctalia-greeter.service'), ('openrc', 'noctalia-greeter'),
+            ('runit', 'noctalia-greeter/run'), ('dinit', 'noctalia-greeter'),
+        ):
+            with self.subTest(init=native):
+                build = self.directory / ('build-' + native)
+                stage = self.directory / ('stage-' + native)
+                service_dir = '/site services/' + native
+                self.command('setup', str(build), str(self.source), '--prefix=/opt/noctalia test',
+                             '--sysconfdir=/etc', '--libexecdir=libexec', '-Ddeployment_profile=true',
+                             '-Ddeployment_user=_site', '-Ddeployment_group=actual-primary',
+                             '-Ddeployment_init=' + native, '-Ddeployment_service_dir=' + service_dir,
+                             '-Ddeployment_pam_dirs=/etc/site-pam,/usr/lib/site-pam',
+                             '-Ddeployment_runit_dependencies=/active services/dbus,/active services/session',
+                             '-Ddeployment_systemd_dependencies=site-bus.service,site-seat.service')
+                self.command('install', '-C', str(build), '--destdir', str(stage), '--no-rebuild')
+                service = stage / service_dir.lstrip('/') / service_name
+                self.assertTrue(service.is_file())
+                self.assertEqual(service.stat().st_mode & 0o777, 0o755 if native in ('openrc', 'runit') else 0o644)
+                launcher = stage / 'opt/noctalia test/libexec/noctalia-greeter-start'
+                self.assertTrue(launcher.is_file())
+                self.assertIn('--pam-dir /etc/site-pam --pam-dir /usr/lib/site-pam', launcher.read_text())
+                config = stage / 'etc/greetd/noctalia-greeter.toml'
+                self.assertEqual(tomllib.loads(config.read_text())['default_session']['user'], '_site')
+                if native == 'runit':
+                    self.assertTrue((service.parent / 'finish').is_file())
+                    self.assertTrue((service.parent / 'log/run').is_file())
+                    self.assertIn("'/active services/dbus'", service.read_text())
+                # Installation performs no account/state provisioning or activation.
+                self.assertFalse((stage / 'var').exists())
+                self.assertFalse((stage / 'etc/passwd').exists())
+                self.assertFalse((stage / 'etc/greetd/config.toml').exists())
+                self.assertFalse(any(path.is_symlink() for path in stage.rglob('*')))
+                config.write_text('administrator settings\n')
+                config.chmod(0o444)
+                before = config.stat()
+                self.command('install', '-C', str(build), '--destdir', str(stage), '--no-rebuild')
+                after = config.stat()
+                self.assertEqual(config.read_text(), 'administrator settings\n')
+                self.assertEqual((before.st_ino, before.st_mode, before.st_mtime_ns, before.st_ctime_ns),
+                                 (after.st_ino, after.st_mode, after.st_mtime_ns, after.st_ctime_ns))
+                config.unlink()
+                config.symlink_to('declarative.toml')
+                self.command('install', '-C', str(build), '--destdir', str(stage), '--no-rebuild')
+                self.assertTrue(config.is_symlink())
+                self.assertEqual(os.readlink(config), 'declarative.toml')
+                self.assertFalse((config.parent / 'declarative.toml').exists())
+
+    def test_optional_declarations_match_selected_account(self) -> None:
+        self.command('setup', str(self.build), str(self.source), '-Ddeployment_profile=true',
+                     '-Ddeployment_user=_site', '-Ddeployment_group=actual-primary',
+                     '-Ddeployment_create_account=true', '-Ddeployment_sysusers_dir=/usr/lib/sysusers.d',
+                     '-Ddeployment_tmpfiles_dir=/usr/lib/tmpfiles.d')
+        stage = self.directory / 'stage'
+        self.command('install', '-C', str(self.build), '--destdir', str(stage), '--no-rebuild')
+        self.assertIn('u _site -:actual-primary', (stage / 'usr/lib/sysusers.d/noctalia-greeter.conf').read_text())
+        self.assertIn(':_site :actual-primary', (stage / 'usr/lib/tmpfiles.d/noctalia-greeter.conf').read_text())
+        self.assertFalse((stage / 'etc/greetd/noctalia-greeter.toml').exists())
+
+    def test_installation_requires_explicit_profile_directory_and_account_ownership(self) -> None:
+        for number, arguments in enumerate((
+            ['-Ddeployment_init=systemd', '-Ddeployment_service_dir=/site'],
+            ['-Ddeployment_profile=true', '-Ddeployment_user=_site', '-Ddeployment_group=primary', '-Ddeployment_init=runit'],
+            ['-Ddeployment_profile=true', '-Ddeployment_user=_site', '-Ddeployment_group=primary', '-Ddeployment_tmpfiles_dir=relative'],
+            ['-Ddeployment_profile=true', '-Ddeployment_user=_site', '-Ddeployment_group=primary', '-Ddeployment_sysusers_dir=/usr/lib/sysusers.d'],
+        )):
+            with self.subTest(arguments=arguments):
+                result = self.command('setup', str(self.directory / ('invalid-' + str(number))),
+                                      str(self.source), *arguments, check=False)
+                self.assertNotEqual(result.returncode, 0)
 
 
 if __name__ == '__main__':

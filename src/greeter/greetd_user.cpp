@@ -2,6 +2,7 @@
 
 #include "core/log.h"
 #include "greeter/appearance_sync.h"
+#include "greeter/system_preparation.h"
 
 #include <cctype>
 #include <cerrno>
@@ -14,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
+#include <toml++/toml.hpp>
 #include <vector>
 
 namespace {
@@ -164,7 +166,52 @@ namespace {
 
 namespace greeter {
 
+  std::optional<std::string>
+  resolveManagedGreeterAccountName(const std::filesystem::path& config, std::string& errorOut) {
+    if (!checkRootControlledPath(config, false, errorOut))
+      return std::nullopt;
+    try {
+      const auto table = toml::parse_file(config.string());
+      const auto user = table["default_session"]["user"].value<std::string>();
+      if (!user || user->empty() || user->find('\0') != std::string::npos) {
+        errorOut = "managed greetd config must set default_session.user";
+        return std::nullopt;
+      }
+      const auto* account = ::getpwnam(user->c_str());
+      if (!account || account->pw_uid == 0) {
+        errorOut = "managed greeter account must exist and must not have UID 0";
+        return std::nullopt;
+      }
+      return user;
+    } catch (const toml::parse_error& error) {
+      errorOut = "invalid managed greetd config: " + std::string(error.description());
+      return std::nullopt;
+    }
+  }
+
   std::optional<std::string> resolveGreeterAccountName() {
+    if (std::string_view(appearance::kDeploymentGreetdConfig).size() != 0) {
+      const auto config = appearance::kDeploymentGreetdConfig;
+      if (const char* overrideConfig = std::getenv("GREETD_CONFIG");
+          overrideConfig && overrideConfig[0] && std::string_view(overrideConfig) != config) {
+        kLog.error(
+            "GREETD_CONFIG conflicts with the package-selected deployment config '{}': {}", config, overrideConfig
+        );
+        return std::nullopt;
+      }
+      std::string error;
+      const auto user = resolveManagedGreeterAccountName(config, error);
+      if (!user) {
+        kLog.error("{}", error);
+        return std::nullopt;
+      }
+      if (const char* overrideUser = std::getenv(kGreeterUserEnv);
+          overrideUser && overrideUser[0] && std::string_view(overrideUser) != *user) {
+        kLog.error("GREETER_USER conflicts with managed default_session.user");
+        return std::nullopt;
+      }
+      return user;
+    }
     if (const char* env = std::getenv(kGreeterUserEnv); env != nullptr && env[0] != '\0') {
       kLog.debug("greeter account from {}: {}", kGreeterUserEnv, env);
       return std::string(env);
@@ -196,6 +243,26 @@ namespace greeter {
   std::optional<GreeterAccountOwnership>
   resolveDataDirOwnership(const std::filesystem::path& dataDir, std::string& errorOut) {
     errorOut.clear();
+    if (std::string_view(appearance::kDeploymentGreetdConfig).size() != 0) {
+      const auto name = resolveGreeterAccountName();
+      const auto* account = name ? ::getpwnam(name->c_str()) : nullptr;
+      if (!account) {
+        errorOut = "cannot resolve the managed greeter account";
+        return std::nullopt;
+      }
+      const GreeterAccountOwnership owner{account->pw_uid, account->pw_gid};
+      struct stat state{};
+      if (::lstat(dataDir.c_str(), &state) == 0) {
+        if (!S_ISDIR(state.st_mode) || state.st_uid != owner.uid || state.st_gid != owner.gid) {
+          errorOut = "state ownership conflicts with the managed greeter account; migrate it explicitly";
+          return std::nullopt;
+        }
+      } else if (errno != ENOENT) {
+        errorOut = "cannot inspect managed state ownership";
+        return std::nullopt;
+      }
+      return owner;
+    }
     std::error_code ec;
     if (std::filesystem::exists(dataDir, ec) && !ec) {
       struct stat st{};

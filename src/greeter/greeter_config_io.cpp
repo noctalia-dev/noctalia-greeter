@@ -1445,7 +1445,7 @@ extern "C" void greeter_compositor_config_load(const char* state_dir, struct gre
 
   const char* dir = state_dir;
   if (dir == nullptr || dir[0] == '\0') {
-    dir = greeter::appearance::kDefaultSyncedDataDir;
+    dir = greeter::appearance::kConfiguredSyncedDataDir;
   }
 
   const auto confPath = std::filesystem::path(dir) / greeter::appearance::kGreeterTomlFileName;

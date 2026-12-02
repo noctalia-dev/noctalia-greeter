@@ -410,7 +410,7 @@ namespace greeter::appearance {
     if (overrideDir != nullptr && overrideDir[0] != '\0') {
       return std::filesystem::path(overrideDir);
     }
-    return std::filesystem::path(kDefaultSyncedDataDir);
+    return std::filesystem::path(kConfiguredSyncedDataDir);
   }
 
   std::filesystem::path packageConfPath() { return syncedDataDirectory() / kGreeterTomlFileName; }

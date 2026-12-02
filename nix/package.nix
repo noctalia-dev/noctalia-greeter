@@ -87,6 +87,8 @@ in
 
 
     mesonBuildType = "release";
+    # The NixOS module owns account/state declarations, including custom groups.
+    mesonFlags = [ "-Dlegacy_tmpfiles=false" ];
 
     ninjaFlags = ["-v"];
 

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Keep runsv's normal restart/stop handling; avoid rapid failures flooding syslog.
+if [ "$1" != 0 ] || [ "$2" != 0 ]; then
+    echo "noctalia-greeter stopped (exit=$1 status=$2); retrying after 5 seconds" >&2
+    exec sleep 5
+fi

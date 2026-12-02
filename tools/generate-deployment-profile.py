@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render build-only deployment artifacts without inspecting or changing the host."""
+"""Render deployment artifacts without inspecting or changing the host."""
 
 from __future__ import annotations
 
@@ -18,9 +18,11 @@ TEMPLATES = {
     'systemd.service.in': 'noctalia-greeter.service',
     'openrc.in': 'noctalia-greeter',
     'runit.run.in': 'noctalia-greeter.run',
+    'runit.finish.in': 'noctalia-greeter.finish',
+    'runit.log.in': 'noctalia-greeter.log',
     'dinit.in': 'noctalia-greeter.dinit',
 }
-EXECUTABLES = {'start.in', 'openrc.in', 'runit.run.in'}
+EXECUTABLES = {'start.in', 'openrc.in', 'runit.run.in', 'runit.finish.in', 'runit.log.in'}
 
 
 def quoted(value: str) -> str:
@@ -42,21 +44,27 @@ def substitutions(args: argparse.Namespace) -> dict[str, str]:
         raise ValueError('the greeter must use an unprivileged account and primary group')
     if not 1 <= args.vt <= 63:
         raise ValueError('vt must be between 1 and 63')
-    for field in ('greetd', 'session', 'prepare', 'launcher', 'config', 'state_dir', 'openrc_run'):
+    for field in ('greetd', 'session', 'prepare', 'launcher', 'config', 'state_dir', 'openrc_run', 'logger', 'runit_sv'):
         value = getattr(args, field)
         if not value.startswith('/') or any(ord(char) < 32 or ord(char) == 127 for char in value):
             raise ValueError(f'{field} must be an absolute path without control characters')
         if '..' in Path(value).parts:
             raise ValueError(f'{field} must not contain parent-directory components')
+        if value == '/' or value.endswith('/') or '.' in value.split('/'):
+            raise ValueError(f'{field} must select a non-root path without dot or trailing components')
     if any(char.isspace() for char in args.openrc_run):
         raise ValueError('openrc_run must be usable as a shebang interpreter')
 
     dependencies = {}
-    for field in ('openrc_dependencies', 'dinit_dependencies'):
+    for field in ('openrc_dependencies', 'dinit_dependencies', 'systemd_dependencies'):
         names = getattr(args, field).split(',') if getattr(args, field) else []
         if any(re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.@:-]*', name) is None for name in names):
             raise ValueError(f'{field} must contain comma-separated native service names')
         dependencies[field] = names
+
+    for value in args.pam_dir + args.runit_dependency:
+        if not value.startswith('/') or '..' in Path(value).parts or any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError('PAM directories and runit prerequisites must be absolute paths without control characters')
 
     # greetd runs the command through a shell; TOML and shell quoting are distinct.
     command = shlex.quote(args.session)
@@ -80,6 +88,7 @@ def substitutions(args: argparse.Namespace) -> dict[str, str]:
         'CONFIG_SH': shlex.quote(args.config),
         'STATE_SH': shlex.quote(args.state_dir),
         'PREPARE_SH': shlex.quote(args.prepare),
+        'PAM_ARGS_SH': ''.join(' --pam-dir ' + shlex.quote(value) for value in args.pam_dir),
         'GREETD_SH': shlex.quote(args.greetd),
         'GROUP_SH': shlex.quote(args.group),
         'LAUNCHER_SH': shlex.quote(args.launcher),
@@ -87,6 +96,13 @@ def substitutions(args: argparse.Namespace) -> dict[str, str]:
         'LAUNCHER_SYSTEMD': quoted(args.launcher.replace('%', '%%').replace('$', '$$')),
         'LAUNCHER_DINIT': quoted(args.launcher.replace('$', '$$')),
         'OPENRC_RUN': args.openrc_run,
+        'LOGGER_SH': shlex.quote(args.logger),
+        'LOGGER_OPENRC': shlex.quote(shlex.quote(args.logger) + ' -t noctalia-greeter'),
+        'RUNIT_DEPENDENCIES': ('\n' + shlex.quote(args.runit_sv) + ' -w 30 check '
+                               + ' '.join(shlex.quote(value) for value in args.runit_dependency)
+                               if args.runit_dependency else ''),
+        'SYSTEMD_DEPENDENCIES': ('Requires=' + ' '.join(dependencies['systemd_dependencies']) + '\nAfter='
+                                 + ' '.join(dependencies['systemd_dependencies']) if dependencies['systemd_dependencies'] else ''),
         'OPENRC_DEPENDENCIES': ('    need ' + ' '.join(dependencies['openrc_dependencies'])
                                 if dependencies['openrc_dependencies'] else ''),
         'DINIT_DEPENDENCIES': '\n'.join('depends-on = ' + name for name in dependencies['dinit_dependencies']),
@@ -97,6 +113,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--template-dir', type=Path, required=True)
     parser.add_argument('--output-dir', type=Path, required=True)
+    parser.add_argument('--template', choices=TEMPLATES)
+    parser.add_argument('--logger', default='/usr/bin/logger')
+    parser.add_argument('--runit-sv', default='/usr/bin/sv')
+    parser.add_argument('--pam-dir', action='append', default=[])
+    parser.add_argument('--runit-dependency', action='append', default=[])
+    parser.add_argument('--systemd-dependencies', default='dbus.service')
     for field in ('user', 'group', 'greetd', 'session', 'prepare', 'launcher', 'config',
                   'state-dir', 'pam-service', 'greeter-pam-service', 'openrc-run',
                   'openrc-dependencies', 'dinit-dependencies'):
@@ -110,7 +132,7 @@ def main() -> None:
         rendered = {
             source: re.sub(r'@([A-Z_]+)@', lambda match: values[match[1]],
                            (args.template_dir / source).read_text())
-            for source in TEMPLATES
+            for source in ([args.template] if args.template else TEMPLATES)
         }
     except (ValueError, KeyError, OSError) as error:
         parser.error(str(error))

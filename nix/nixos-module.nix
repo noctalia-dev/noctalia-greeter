@@ -108,8 +108,8 @@ in
   config =
     let
       user = config.services.greetd.settings.default_session.user;
-      group =
-        if config.users.users.${user}.group != "" then config.users.users.${user}.group else "greeter";
+      account = config.users.users.${user} or { };
+      group = account.group or "";
     in
     lib.mkIf cfg.enable (lib.mkMerge [
       {
@@ -120,8 +120,9 @@ in
         systemd.tmpfiles.settings."10-noctalia-greeter" =
           {
             "/var/lib/noctalia-greeter".d = {
-              inherit user group;
-              mode = "0750";
+              user = ":${user}";
+              group = ":${group}";
+              mode = ":0750";
             };
           }
           // lib.optionalAttrs (cfg.settings != { }) {
@@ -140,6 +141,15 @@ in
           );
         };
 
+        # Keep NixOS's existing greetd/PAM/session wiring and prepare only missing state.
+        systemd.services.greetd.preStart = lib.mkBefore (lib.escapeShellArgs [
+          (lib.getExe' pkgs.coreutils "env")
+          "GREETER_USER=${user}"
+          "NOCTALIA_GREETER_STATE_DIR=/var/lib/noctalia-greeter"
+          "${cfg.package}/bin/noctalia-greeter-apply-appearance"
+          "--setup-system"
+        ]);
+
         services.accounts-daemon.enable = lib.mkDefault true;
 
         security.polkit =
@@ -154,6 +164,10 @@ in
           {
             assertion = (config.users.users.${user} or { }) != { };
             message = "noctalia-greeter: user ${user} does not exist. Please create it before referencing it.";
+          }
+          {
+            assertion = group != "" && (account.uid or null) != 0;
+            message = "noctalia-greeter: configure a non-root greeter account with its actual primary group.";
           }
           {
             assertion = lib.all (name: builtins.hasAttr name config.users.users) cfg.passwordless-sync-users;

@@ -11,9 +11,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/greetd_setup_lib.sh"
 
 SESSION_BIN="$(find_session_bin)"
-SYNCED_DATA_DIR="/var/lib/noctalia-greeter"
-
-APPLY_APPEARANCE="$(find_apply_appearance || true)"
 GREETER_USER="$(resolve_greeter_user)"
 
 echo "info: applying greetd PAM runtime module patch..."
@@ -21,26 +18,6 @@ echo "info: applying greetd PAM runtime module patch..."
 
 echo "info: preparing greeter paths..."
 ensure_greeter_paths "${GREETER_USER}"
-
-# Optional: also apply systemd/opentmpfiles drop-in when present (boot recreate).
-# Portable ensure_greeter_paths above remains the source of truth for packaging.
-if command -v systemd-tmpfiles >/dev/null 2>&1; then
-  systemd-tmpfiles --create noctalia-greeter.conf 2>/dev/null || true
-elif command -v opentmpfiles >/dev/null 2>&1; then
-  opentmpfiles --create noctalia-greeter.conf 2>/dev/null || true
-elif command -v tmpfiles >/dev/null 2>&1; then
-  tmpfiles --create noctalia-greeter.conf 2>/dev/null || true
-fi
-
-if [[ -n "${APPLY_APPEARANCE}" ]]; then
-  echo "info: installing greeter.toml via ${APPLY_APPEARANCE} --setup-system"
-  GREETER_USER="${GREETER_USER}" "${APPLY_APPEARANCE}" --setup-system
-else
-  echo "error: noctalia-greeter-apply-appearance not found; build/install first." >&2
-  exit 1
-fi
-
-echo "info: appearance sync target: ${SYNCED_DATA_DIR}"
 
 if [[ ! -x "${SESSION_BIN}" ]]; then
   echo "warn: session launcher '${SESSION_BIN}' not found or not executable."

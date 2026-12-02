@@ -204,7 +204,9 @@ the configuration intact.
 
 Some packages and declarative modules prepare greeter state automatically.
 If yours does, verify its configured account and state directory. Otherwise,
-initialize the state after configuring greetd's session user.
+initialize the state after configuring greetd's session user. Packages using a
+dedicated Noctalia deployment resolve the account from that deployment's greetd
+config, including when a helper runs outside the login service.
 
 The shipped tmpfiles rule creates `/var/lib/noctalia-greeter` with mode `0750`
 and ownership `greeter:greeter` on systems that process it. If greetd uses a
@@ -361,7 +363,9 @@ services.displayManager.noctalia-greeter = {
 ```
 
 The project module enables greetd, AccountsService, and Polkit, and configures
-greetd to launch the packaged `noctalia-greeter-session`. The two modules use
+greetd to launch the packaged `noctalia-greeter-session`. It prepares missing
+state before startup using the selected account's actual primary group, and
+reports existing ownership conflicts without taking the files over. The two modules use
 different option paths and cursor-theme interfaces, so enable only one.
 
 Rebuild and reboot through the normal NixOS workflow to verify that the greeter

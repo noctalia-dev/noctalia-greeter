@@ -2,12 +2,14 @@
 Description=Noctalia Greeter
 After=systemd-user-sessions.service plymouth-quit-wait.service
 After=getty@tty@VT@.service kmsconvt@tty@VT@.service
+@SYSTEMD_DEPENDENCIES@
 Conflicts=greetd.service getty@tty@VT@.service kmsconvt@tty@VT@.service
 StartLimitIntervalSec=30
 StartLimitBurst=5
 
 [Service]
 Type=simple
+ExecStartPre=@LAUNCHER_SYSTEMD@ --prepare-only
 ExecStart=@LAUNCHER_SYSTEMD@
 IgnoreSIGPIPE=no
 SendSIGHUP=yes

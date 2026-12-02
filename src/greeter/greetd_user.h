@@ -15,6 +15,10 @@ namespace greeter {
     gid_t gid = 0;
   };
 
+  // Strict managed source: default_session.user only, no owner/name fallback.
+  [[nodiscard]] std::optional<std::string>
+  resolveManagedGreeterAccountName(const std::filesystem::path& config, std::string& errorOut);
+
   // Greetd session user for install/setup (GREETER_USER, state dir owner, or greetd config).
   [[nodiscard]] std::optional<std::string> resolveGreeterAccountName();
 

@@ -4,5 +4,11 @@ set -eu
 export GREETD_CONFIG=@CONFIG_SH@
 export NOCTALIA_GREETER_STATE_DIR=@STATE_SH@
 
-@PREPARE_SH@ --greetd-config @CONFIG_SH@ --expected-group @GROUP_SH@ --expected-vt @VT@
+[ "$#" -le 1 ] || { echo "usage: noctalia-greeter-start [--prepare-only]" >&2; exit 2; }
+case "${1:-}" in
+    "" | --prepare-only) ;;
+    *) echo "usage: noctalia-greeter-start [--prepare-only]" >&2; exit 2 ;;
+esac
+@PREPARE_SH@ --greetd-config @CONFIG_SH@ --expected-group @GROUP_SH@ --expected-vt @VT@@PAM_ARGS_SH@
+[ "${1:-}" != --prepare-only ] || exit 0
 exec @GREETD_SH@ --config @CONFIG_SH@

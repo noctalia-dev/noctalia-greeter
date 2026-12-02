@@ -9,11 +9,14 @@
 
 namespace {
   void usage() {
-    std::cout << "Usage: noctalia-greeter-prepare --greetd-config PATH --expected-group GROUP --expected-vt VT\n"
-                 "       [--pam-dir PATH ...]\n\n"
-                 "Validate a managed greetd deployment and create missing state. Requires root.\n"
-                 "NOCTALIA_GREETER_STATE_DIR overrides /var/lib/noctalia-greeter.\n"
-                 "--pam-dir replaces the default PAM search directories; repeat for vendor policy.\n";
+    std::cout
+        << "Usage: noctalia-greeter-prepare --greetd-config PATH --expected-group GROUP --expected-vt VT\n"
+           "       [--pam-dir PATH ...]\n\n"
+           "Validate a managed greetd deployment and create missing state. Requires root.\n"
+        << "NOCTALIA_GREETER_STATE_DIR overrides "
+        << greeter::appearance::kConfiguredSyncedDataDir
+        << ".\n"
+        << "--pam-dir replaces the default PAM search directories; repeat for vendor policy.\n";
   }
 } // namespace
 
@@ -24,7 +27,7 @@ int main(int argc, char** argv) {
   options.greeter = std::filesystem::path(PREPARE_BINDIR) / "noctalia-greeter";
   options.compositor = std::filesystem::path(PREPARE_BINDIR) / "noctalia-greeter-compositor";
   options.assets = PREPARE_ASSETS;
-  options.state = greeter::appearance::kDefaultSyncedDataDir;
+  options.state = greeter::appearance::kConfiguredSyncedDataDir;
   if (const char* state = std::getenv(greeter::appearance::kSyncedDataDirEnv))
     options.state = state;
   if (const char* user = std::getenv(greeter::kGreeterUserEnv))

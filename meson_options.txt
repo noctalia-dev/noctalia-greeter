@@ -6,7 +6,17 @@ option(
 )
 
 option('deployment_profile', type: 'boolean', value: false,
-  description: 'Generate deployment artifacts for packaging; does not install services')
+  description: 'Generate a managed deployment profile and configure helper defaults')
+option('deployment_init', type: 'combo', choices: ['none', 'systemd', 'openrc', 'runit', 'dinit'], value: 'none',
+  description: 'Native integration to install; none leaves services/config uninstalled')
+option('deployment_service_dir', type: 'string', value: '',
+  description: 'Explicit native service installation directory')
+option('deployment_sysusers_dir', type: 'string', value: '',
+  description: 'Install optional account declaration here; empty disables installation')
+option('deployment_tmpfiles_dir', type: 'string', value: '',
+  description: 'Install optional creation-only state declaration here; empty disables installation')
+option('legacy_tmpfiles', type: 'boolean', value: true,
+  description: 'Install the legacy greeter:greeter state rule when no managed profile is selected')
 option('deployment_user', type: 'string', value: '',
   description: 'Explicit greetd greeter account for the deployment profile')
 option('deployment_group', type: 'string', value: '',
@@ -25,6 +35,16 @@ option('deployment_pam_service', type: 'string', value: 'greetd',
   description: 'Installed PAM service for authenticated sessions')
 option('deployment_greeter_pam_service', type: 'string', value: 'greetd-greeter',
   description: 'Installed PAM service for the greeter session')
+option('deployment_pam_dirs', type: 'array', value: [],
+  description: 'Explicit PAM policy search directories; empty uses preparation defaults')
+option('deployment_systemd_dependencies', type: 'array', value: ['dbus.service'],
+  description: 'Required native units, ordered before the greeter')
+option('deployment_logger', type: 'string', value: '/usr/bin/logger',
+  description: 'Syslog stdin logger for OpenRC and runit')
+option('deployment_runit_sv', type: 'string', value: '/usr/bin/sv',
+  description: 'runit sv executable used for prerequisite checks')
+option('deployment_runit_dependencies', type: 'array', value: [],
+  description: 'Absolute paths of already enabled runit prerequisites to check before startup')
 option('deployment_openrc_run', type: 'string', value: '/sbin/openrc-run',
   description: 'Absolute OpenRC service interpreter path')
 option('deployment_openrc_dependencies', type: 'array', value: ['localmount'],
