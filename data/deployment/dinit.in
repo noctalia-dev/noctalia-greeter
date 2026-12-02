@@ -1,0 +1,8 @@
+type = process
+command = @LAUNCHER_DINIT@
+@DINIT_DEPENDENCIES@
+restart = true
+restart-delay = 1
+restart-limit-interval = 30
+restart-limit-count = 5
+stop-timeout = 30

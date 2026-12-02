@@ -4,3 +4,30 @@ option(
   value: false,
   description: 'Optimize for the build machine CPU; output may not be portable',
 )
+
+option('deployment_profile', type: 'boolean', value: false,
+  description: 'Generate deployment artifacts for packaging; does not install services')
+option('deployment_user', type: 'string', value: '',
+  description: 'Explicit greetd greeter account for the deployment profile')
+option('deployment_group', type: 'string', value: '',
+  description: 'Actual primary group of the deployment account')
+option('deployment_create_account', type: 'boolean', value: false,
+  description: 'Declare a new package-owned account; leave false to reuse a dependency account')
+option('deployment_greetd', type: 'string', value: '/usr/bin/greetd',
+  description: 'Absolute greetd executable path')
+option('deployment_config', type: 'string', value: '',
+  description: 'Absolute greetd config path; empty selects sysconfdir/greetd/noctalia-greeter.toml')
+option('deployment_state_dir', type: 'string', value: '/var/lib/noctalia-greeter',
+  description: 'Absolute persistent state path for the deployment profile')
+option('deployment_vt', type: 'integer', value: 1, min: 1, max: 63,
+  description: 'VT coordinated by the deployment config and native service')
+option('deployment_pam_service', type: 'string', value: 'greetd',
+  description: 'Installed PAM service for authenticated sessions')
+option('deployment_greeter_pam_service', type: 'string', value: 'greetd-greeter',
+  description: 'Installed PAM service for the greeter session')
+option('deployment_openrc_run', type: 'string', value: '/sbin/openrc-run',
+  description: 'Absolute OpenRC service interpreter path')
+option('deployment_openrc_dependencies', type: 'array', value: ['localmount'],
+  description: 'Required OpenRC services for the deployment template')
+option('deployment_dinit_dependencies', type: 'array', value: ['login.target'],
+  description: 'Required dinit services for the deployment template')

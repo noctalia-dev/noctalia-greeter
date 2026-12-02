@@ -1,0 +1,10 @@
+[terminal]
+vt = @VT@
+
+[general]
+service = @PAM_TOML@
+
+[default_session]
+command = @SESSION_TOML@
+user = @USER_TOML@
+service = @GREETER_PAM_TOML@

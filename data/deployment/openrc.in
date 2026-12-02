@@ -1,0 +1,12 @@
+#!@OPENRC_RUN@
+description="Noctalia Greeter"
+supervisor=supervise-daemon
+command=@LAUNCHER_OPENRC@
+respawn_delay=1
+respawn_max=5
+respawn_period=30
+
+depend() {
+@OPENRC_DEPENDENCIES@
+    provide display-manager
+}

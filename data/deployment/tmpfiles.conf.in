@@ -1,0 +1,3 @@
+# Optional: requires tmpfiles support for creation-only mode and ownership.
+# Leave existing state untouched; shared preparation must validate it.
+d @STATE_TMPFILES@ :0750 :@USER@ :@GROUP@ - -

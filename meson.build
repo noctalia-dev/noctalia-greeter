@@ -28,6 +28,8 @@ if get_option('native_optimizations')
   add_project_arguments('-march=native', '-mtune=native', language: ['c', 'cpp'])
 endif
 
+subdir('data/deployment')
+
 wayland_client_dep = dependency('wayland-client')
 wayland_protos_dep = dependency('wayland-protocols')
 xkbcommon_dep      = dependency('xkbcommon')
@@ -896,6 +898,13 @@ test(
   env: ['LIBGL_ALWAYS_SOFTWARE=1'],
 )
 
+
+test(
+  'deployment-profile',
+  find_program('python3'),
+  args: [meson.project_source_root() / 'tests/deployment_profile_test.py'],
+  timeout: 60,
+)
 
 test(
   'version-metadata',

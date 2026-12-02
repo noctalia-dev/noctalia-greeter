@@ -1,0 +1,2 @@
+# Reuse dependency-owned accounts unless creation was explicitly requested.
+@ACCOUNT_DECLARATION@

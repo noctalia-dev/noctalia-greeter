@@ -1,0 +1,20 @@
+[Unit]
+Description=Noctalia Greeter
+After=systemd-user-sessions.service plymouth-quit-wait.service
+After=getty@tty@VT@.service kmsconvt@tty@VT@.service
+Conflicts=greetd.service getty@tty@VT@.service kmsconvt@tty@VT@.service
+StartLimitIntervalSec=30
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=@LAUNCHER_SYSTEMD@
+IgnoreSIGPIPE=no
+SendSIGHUP=yes
+TimeoutStopSec=30s
+KeyringMode=shared
+Restart=always
+RestartSec=1
+
+[Install]
+Alias=display-manager.service

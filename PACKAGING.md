@@ -221,6 +221,31 @@ initialization steps in the [installation guide](docs/user/installation.md#initi
 
 Do **not** put environment assignments inside greetd TOML (`FOO=1 /path/...` is invalid). Use a plain path, or `env FOO=1 /path/...` in `command` if needed.
 
+### Generate a deployment profile
+
+An opt-in build target generates packaging artifacts under
+`build/data/deployment/`: a greetd config, account/state declarations, an exec
+launcher and systemd/OpenRC/runit/dinit service templates. It does not install
+services or provide the launcher's preparation executable.
+The OpenRC artifact is `noctalia-greeter`; `noctalia-greeter.run` is the runit
+service directory's `run` script.
+
+```sh
+meson configure build -Ddeployment_profile=true \
+  -Ddeployment_user=ACCOUNT -Ddeployment_group=PRIMARY_GROUP
+meson compile -C build deployment-profile
+```
+
+Use the intended account's actual primary group. Accounts are reused by default;
+set `deployment_create_account=true` only when your package owns provisioning.
+Meson installation directories determine paths; override `deployment_greetd`,
+`deployment_config`, `deployment_state_dir`, `deployment_vt` and the two
+`deployment_*pam_service` options to match your package. `deployment_openrc_run`
+selects the OpenRC interpreter; `deployment_openrc_dependencies` and
+`deployment_dinit_dependencies` select native prerequisites. The optional
+tmpfiles fragment uses creation-only mode/ownership markers and requires an
+implementation supporting that syntax.
+
 ## Greeter session user resolution
 
 Several tools need the Unix account greetd uses for the greeter session
