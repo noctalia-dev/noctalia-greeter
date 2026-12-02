@@ -38,8 +38,7 @@ namespace {
         << greeter::appearance::syncedDataDirectory().string()
         << " (owned by the greetd session user).\n"
         << "Sync validates and merges into sync.toml as the greetd session user.\n"
-        << "--setup-system creates greeter.toml / sync.toml and chowns them to the "
-           "greetd user.\n\n"
+        << "--setup-system creates missing state for the greetd user; existing files and symlinks are preserved.\n\n"
         << "Environment:\n"
         << "  "
         << greeter::appearance::kSyncedDataDirEnv

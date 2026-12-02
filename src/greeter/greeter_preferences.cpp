@@ -4,6 +4,7 @@
 #include "greeter/appearance_sync.h"
 #include "greeter/greeter_config_store.h"
 #include "greeter/privileged_state_paths.h"
+#include "greeter/system_preparation.h"
 
 #include <algorithm>
 #include <array>
@@ -27,9 +28,6 @@
 namespace {
 
   constexpr Logger kLog("greeter-prefs");
-
-  constexpr mode_t kSyncedDirMode = S_IRWXU | S_IRGRP | S_IXGRP;
-  constexpr mode_t kGreeterConfMode = S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH;
 
   bool validLegacyClockPosition(std::string_view position) {
     constexpr std::array<std::string_view, 8> positions{"above-panel", "top-left",      "top-center",   "top-right",
@@ -293,20 +291,6 @@ namespace {
     });
 
     return count;
-  }
-
-  [[nodiscard]] bool setPathMode(const std::filesystem::path& path, const mode_t mode, std::string& errorOut) {
-    return greeter::privileged_state::setMode(path, mode, errorOut);
-  }
-
-  [[nodiscard]] bool
-  setPathOwner(const std::filesystem::path& path, const std::string& account, std::string& errorOut) {
-    struct passwd* pw = ::getpwnam(account.c_str());
-    if (pw == nullptr) {
-      errorOut = "account '" + account + "' does not exist";
-      return false;
-    }
-    return greeter::privileged_state::setOwnership(path, pw->pw_uid, pw->pw_gid, errorOut);
   }
 
   constexpr const char* kLegacyStateTomlFileName = "state.toml";
@@ -672,73 +656,13 @@ namespace greeter {
       errorOut = "installGreeterSystemLayout requires root";
       return false;
     }
-
-    if (greeterUser.empty()) {
-      errorOut = "greeter account name is empty";
+    const std::string user(greeterUser);
+    const auto* account = user.empty() ? nullptr : ::getpwnam(user.c_str());
+    if (!account) {
+      errorOut = "greeter account '" + user + "' does not exist";
       return false;
     }
-
-    const auto dataDir = appearance::syncedDataDirectory();
-    std::error_code ec;
-    std::filesystem::create_directories(dataDir, ec);
-    if (ec) {
-      errorOut = std::string("failed to create '") + dataDir.string() + "': " + ec.message();
-      return false;
-    }
-    if (!setPathMode(dataDir, kSyncedDirMode, errorOut)) {
-      return false;
-    }
-
-    const std::string greeterAccount(greeterUser);
-    if (!setPathOwner(dataDir, greeterAccount, errorOut)) {
-      return false;
-    }
-
-    const auto confPath = greeterConfPath();
-    const bool confExisted = std::filesystem::exists(confPath, ec) && !ec;
-    // Load before unlinking a symlinked config so its content carries over into the real file.
-    config::clearConfigDiagnostics();
-    const config::GreeterConfigFile file = config::loadConfig(confPath);
-    if (!config::configDiagnostics().empty()) {
-      errorOut = "refusing to overwrite invalid greeter.toml: " + config::configDiagnostics().front().message;
-      return false;
-    }
-    if (!greeter::privileged_state::removeSymlinkIfPresent(confPath, errorOut)) {
-      return false;
-    }
-    if (!config::writeConfig(confPath, file)) {
-      errorOut = "failed to write greeter.toml";
-      return false;
-    }
-    if (!setPathMode(confPath, kGreeterConfMode, errorOut)) {
-      return false;
-    }
-    if (!setPathOwner(confPath, greeterAccount, errorOut)) {
-      return false;
-    }
-
-    migrateLegacyRuntimeKeysToSync();
-    const auto syncPath = greeterSyncPath();
-    if (!greeter::privileged_state::removeSymlinkIfPresent(syncPath, errorOut)) {
-      return false;
-    }
-    if (!std::filesystem::is_regular_file(syncPath, ec) || ec) {
-      if (!config::writeSync(syncPath, {})) {
-        errorOut = "failed to write sync.toml";
-        return false;
-      }
-    }
-    if (!setPathMode(syncPath, kGreeterConfMode, errorOut)) {
-      return false;
-    }
-    if (!setPathOwner(syncPath, greeterAccount, errorOut)) {
-      return false;
-    }
-
-    kLog.info(
-        "{} greeter.toml at '{}' for user '{}'", confExisted ? "updated" : "created", confPath.string(), greeterAccount
-    );
-    return true;
+    return ensureGreeterState(appearance::syncedDataDirectory(), user, {account->pw_uid, account->pw_gid}, errorOut);
   }
 
   bool saveGreeterPreferences(const GreeterPreferences& prefs) {

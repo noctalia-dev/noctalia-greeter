@@ -2,6 +2,7 @@
 
 #include "config/config_types.h"
 #include "greeter/greeter_config_store.h"
+#include "greeter/state_paths.h"
 
 #include <filesystem>
 #include <optional>
@@ -20,16 +21,12 @@ namespace greeter::appearance {
   // Staging: shell writes sync.toml (+ wallpapers, optional layout/transforms/scales text files).
   // Legacy shells may still stage appearance.json; apply accepts either.
   // Precedence: greeter.toml wins over sync.toml when both set.
-  inline constexpr const char* kDefaultSyncedDataDir = "/var/lib/noctalia-greeter";
   inline constexpr const char* kManifestFileName = "appearance.json";
   inline constexpr const char* kOutputLayoutFileName = "output_layout";
   inline constexpr const char* kOutputTransformsFileName = "output_transforms";
   inline constexpr const char* kOutputScalesFileName = "output_scales";
-  inline constexpr const char* kGreeterTomlFileName = "greeter.toml";
-  inline constexpr const char* kSyncTomlFileName = "sync.toml";
   inline constexpr const char* kWallpaperBaseName = "wallpaper";
   inline constexpr const char* kSyncedSchemeDisplayName = "Synced";
-  inline constexpr const char* kSyncedDataDirEnv = "NOCTALIA_GREETER_STATE_DIR";
 
   [[nodiscard]] std::filesystem::path syncedDataDirectory();
   [[nodiscard]] std::filesystem::path packageConfPath();

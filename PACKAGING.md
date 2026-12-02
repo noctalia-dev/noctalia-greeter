@@ -86,6 +86,7 @@ Greeter adapters, configuration validation and providers stay outside the mirror
 <prefix>/bin/noctalia-greeter-session
 <prefix>/bin/noctalia-greeter-xsession
 <prefix>/bin/noctalia-greeter-apply-appearance
+<prefix>/bin/noctalia-greeter-prepare
 <prefix>/bin/noctalia-greeter-print-greetd-config   # optional helper
 <prefix>/share/noctalia-greeter/assets/...
 <prefix>/share/noctalia-greeter/setup_greeter_system.sh
@@ -226,7 +227,13 @@ Do **not** put environment assignments inside greetd TOML (`FOO=1 /path/...` is 
 An opt-in build target generates packaging artifacts under
 `build/data/deployment/`: a greetd config, account/state declarations, an exec
 launcher and systemd/OpenRC/runit/dinit service templates. It does not install
-services or provide the launcher's preparation executable.
+services. The installed `noctalia-greeter-prepare` validates the selected config,
+account/primary group, VT, PAM policy files, binaries and assets before creating
+missing state. It preserves existing files and declarative symlinks, reports
+ownership conflicts, and never creates accounts or edits PAM. Both PAM roles
+must be explicit in the managed config; the command must directly select the
+installed session wrapper. The legacy `--setup-system` entrypoint uses the same
+ensure-only state initialization without deployment preflight.
 The OpenRC artifact is `noctalia-greeter`; `noctalia-greeter.run` is the runit
 service directory's `run` script.
 
@@ -245,6 +252,13 @@ selects the OpenRC interpreter; `deployment_openrc_dependencies` and
 `deployment_dinit_dependencies` select native prerequisites. The optional
 tmpfiles fragment uses creation-only mode/ownership markers and requires an
 implementation supporting that syntax.
+
+For deployment preflight, run the generated launcher's preparation command as
+root, with the intended `NOCTALIA_GREETER_STATE_DIR`. PAM lookup checks the build's
+sysconfdir, `/etc/pam.d` and `/usr/lib/pam.d`; repeated `--pam-dir PATH` options
+replace that search list for other policy locations. Preflight checks policy
+presence, not authentication or session registration. These templates are build
+artifacts and are not installed as native services.
 
 ## Greeter session user resolution
 

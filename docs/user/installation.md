@@ -223,24 +223,25 @@ after reboot:
 sudo systemd-tmpfiles --create noctalia-greeter.conf
 ```
 
-Initialize the configuration files, or migrate state from an older installation:
+Create missing configuration files:
 
 ```sh
 sudo noctalia-greeter-apply-appearance --setup-system
 ```
 
-This creates or updates `greeter.toml` and `sync.toml` without editing PAM.
-It also creates the state directory on systems without tmpfiles processing.
-If `greeter.toml` is a valid symlink, setup copies its configured settings into a
-regular file without modifying the original target. Setup refuses to rewrite a
-file with parse or layout-validation errors, preserving the file and any symlink
-for you to repair before retrying. Runtime's per-field layout fallback does not
-make such a file eligible for a setup rewrite.
+This creates missing state without editing PAM. New directories use mode `0750`
+and new files use `0644`, owned by the greeter account and its actual primary
+group. Existing files, permissions and root-controlled declarative symlinks are
+preserved, including configuration with errors. Repair invalid settings using
+the greeter's diagnostics. For older installations, missing `sync.toml` is left
+to the runtime loader so initialization does not block its existing migration.
 
-When changing the greeter account, apply the tmpfiles override and run the
-helper again. Existing state-directory ownership takes precedence over the
-user in greetd's configuration when the helper resolves the account. Pass
-`GREETER_USER` explicitly if the existing owner differs from the intended user:
+Changing accounts requires deliberate ownership migration; setup reports
+conflicting ownership instead of taking existing state over. Update the tmpfiles
+override and ownership of the state directory and account-owned mutable files,
+preserving administrator-managed configuration and symlink targets. Existing
+state-directory ownership takes precedence over greetd's configuration in this
+legacy helper. Select the intended account explicitly when initializing it:
 
 ```sh
 sudo env GREETER_USER=ACCOUNT noctalia-greeter-apply-appearance --setup-system

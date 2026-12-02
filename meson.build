@@ -138,6 +138,7 @@ _greeter_sources = files(
   'src/greeter/widgets/sysmon_widget.cpp',
   'src/greeter/widgets/button_widget.cpp',
   'src/greeter/greeter_preferences.cpp',
+  'src/greeter/system_preparation.cpp',
   'src/greeter/greeter_sessions.cpp',
   'src/greeter/greeter_model.cpp',
   'src/greeter/greeter_auth_controller.cpp',
@@ -252,6 +253,7 @@ _apply_appearance_support_sources = files(
   'src/greeter/greeter_config_io.cpp',
     'src/greeter/greeter_layout.cpp',
   'src/greeter/greeter_preferences.cpp',
+  'src/greeter/system_preparation.cpp',
   'src/tools/secure_appearance_sync.cpp',
   'src/tools/greeter_customization_sync.cpp',
   'src/greeter/widgets/widget_image_source.cpp',
@@ -261,6 +263,39 @@ _apply_appearance_support_sources = files(
 _apply_appearance_sources = _apply_appearance_support_sources + files('src/tools/apply_appearance_main.cpp')
 
 _greeter_tools_inc = include_directories('src', 'lib')
+
+_prepare_paths = configuration_data()
+_prepare_paths.set_quoted('PREPARE_BINDIR', get_option('prefix') / get_option('bindir'))
+_prepare_paths.set_quoted('PREPARE_ASSETS', get_option('prefix') / get_option('datadir') / 'noctalia-greeter/assets')
+_prepare_paths.set_quoted('PREPARE_GREETD', get_option('deployment_greetd'))
+_prepare_paths.set_quoted('PREPARE_PAM_DIRECTORY', get_option('prefix') / get_option('sysconfdir') / 'pam.d')
+_prepare_header = configure_file(input: 'src/tools/prepare_paths.h.in', output: 'prepare_paths.h', configuration: _prepare_paths)
+
+greeter_preparation = static_library('greeter-preparation',
+  sources: files('src/greeter/system_preparation.cpp'),
+  dependencies: [tomlplusplus_dep],
+  include_directories: include_directories('src'),
+  cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
+)
+prepare_executable = executable('noctalia-greeter-prepare',
+  sources: [files('src/tools/prepare_main.cpp'), _prepare_header],
+  link_with: greeter_preparation,
+  include_directories: include_directories('src'),
+  cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
+  install: true,
+)
+
+system_preparation_test = executable('system-preparation-test',
+  sources: files('tests/system_preparation_test.cpp'),
+  link_with: greeter_preparation,
+  include_directories: include_directories('src'),
+  cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
+  build_by_default: false,
+)
+test('system-preparation', find_program('sh'),
+  args: [meson.project_source_root() / 'tests/system_preparation_test.sh', system_preparation_test],
+)
+test('prepare-help', prepare_executable, args: ['--help'])
 
 apply_appearance_executable = executable('noctalia-greeter-apply-appearance',
   sources: _apply_appearance_sources,

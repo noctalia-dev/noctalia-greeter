@@ -51,7 +51,7 @@ greetd does not interpret a bare environment assignment as a command, so keep th
 
 Check the logs first. Confirm that `/var/lib/noctalia-greeter` exists, is mode `0750`, and is owned by the account configured as greetd's greeter user. Also verify that the greeter package's required `assets/` tree was installed.
 
-Follow [greeter state initialization](installation.md#initialize-greeter-state), including the tmpfiles override if greetd uses a custom greeter account. Run `sudo noctalia-greeter-apply-appearance --setup-system` to initialize or repair the configuration files after fixing directory ownership. Whether reinstalling a package performs this setup depends on the distribution's packaging.
+Follow [greeter state initialization](installation.md#initialize-greeter-state), including the tmpfiles override if greetd uses a custom greeter account. After resolving ownership conflicts, run `sudo noctalia-greeter-apply-appearance --setup-system` to create missing state. It preserves existing configuration, symlinks and permissions; repair invalid settings separately. Whether reinstalling a package performs setup depends on the distribution's packaging.
 
 For a source checkout, `sudo ./scripts/setup_greeter_system.sh` performs the complete system setup, including its PAM adjustment; `just setup-log-dir` repairs only the state directory. Follow your distribution's PAM integration and setup procedure. See [Installation](installation.md#3-configure-greetd).
 

@@ -931,20 +931,12 @@ visible=true
           std::filesystem::create_symlink(target, config);
         }
         std::string error;
-        const bool valid = content == kConfig;
-        require(greeter::installGreeterSystemLayout("root", error) == valid, "unexpected setup result: " + error);
-        if (valid) {
-          require(!std::filesystem::is_symlink(config), "setup did not convert config symlink");
+        require(greeter::installGreeterSystemLayout("root", error), "setup failed: " + error);
+        require(readFile(config) == content, "setup rewrote existing config");
+        require(std::filesystem::is_symlink(config) == symlink, "setup replaced config symlink");
+        require(!std::filesystem::exists(fixture.directory / "sync.toml"), "setup shadowed runtime migration");
+        if (content == kConfig)
           requireSettings(greeter::config::loadConfig(config));
-          require(std::filesystem::is_regular_file(fixture.directory / "sync.toml"), "setup did not create sync");
-        } else {
-          require(
-              error.find("refusing to overwrite invalid greeter.toml") != std::string::npos,
-              "setup refusal lacks useful error"
-          );
-          require(readFile(config) == content, "setup rewrote invalid config");
-          require(std::filesystem::is_symlink(config) == symlink, "setup removed invalid config symlink");
-        }
         if (symlink) {
           require(readFile(target) == content, "setup changed declarative target");
           require(

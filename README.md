@@ -62,6 +62,8 @@ After installation:
 
 Administrator settings in `greeter.toml` survive startup migration, appearance
 Sync, and login-screen choices unchanged. Mutable state lives in `sync.toml`.
+State initialization creates missing files and preserves existing configuration,
+declarative symlinks and ownership; see [initialization](docs/user/installation.md#initialize-greeter-state).
 
 Configure mouse speed and acceleration under `[pointer]`; see
 [Pointer sensitivity](docs/user/input.md#pointer-sensitivity).

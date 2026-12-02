@@ -113,7 +113,7 @@ namespace greeter {
   // CLI default → default_user.
   [[nodiscard]] std::optional<std::string> resolveInitialUserName(const GreeterPreferences& prefs);
 
-  // Root only: state dir, greeter.toml + sync.toml, chown to greeterUser.
+  // Root only: create missing state, preserving existing files, symlinks and ownership.
   [[nodiscard]] bool installGreeterSystemLayout(std::string_view greeterUser, std::string& errorOut);
 
 } // namespace greeter
