@@ -1,25 +1,23 @@
 _deployment_config = ''
 _deployment_state = '/var/lib/noctalia-greeter'
 _deployment_native = get_option('deployment_init')
-if not get_option('deployment_profile') and (_deployment_native != 'none' or get_option('deployment_sysusers_dir') != '' or get_option('deployment_tmpfiles_dir') != '')
+if not get_option('deployment_profile') and (get_option('deployment_service_dir') != '' or get_option('deployment_tmpfiles_dir') != '')
   error('deployment installation requires deployment_profile=true')
 endif
 if get_option('deployment_profile')
   if get_option('deployment_user') == '' or get_option('deployment_group') == ''
-    error('deployment_profile requires explicit deployment_user and deployment_group')
+    error('deployment_user and deployment_group must not be empty')
   endif
   if _deployment_native != 'none' and get_option('deployment_service_dir') == ''
-    error('deployment_init requires an explicit deployment_service_dir')
+    error('deployment_init=' + _deployment_native + ' requires an explicit deployment_service_dir; ' +
+      'for another init set deployment_init=openrc, deployment_init=runit, deployment_init=dinit or deployment_init=none')
   endif
-  foreach directory : ['deployment_service_dir', 'deployment_sysusers_dir', 'deployment_tmpfiles_dir']
+  foreach directory : ['deployment_service_dir', 'deployment_tmpfiles_dir']
     value = get_option(directory)
     if value != '' and (not value.startswith('/') or '..' in value.split('/'))
       error(directory + ' must be an absolute installation directory without parent components')
     endif
   endforeach
-  if get_option('deployment_sysusers_dir') != '' and not get_option('deployment_create_account')
-    error('installing sysusers requires deployment_create_account=true; shared accounts belong to their provider')
-  endif
 
   _deployment_config = get_option('deployment_config')
   if _deployment_config == ''
@@ -53,13 +51,9 @@ if get_option('deployment_profile')
   foreach dependency : get_option('deployment_runit_dependencies')
     _deployment_args += ['--runit-dependency', dependency]
   endforeach
-  if get_option('deployment_create_account')
-    _deployment_args += '--create-account'
-  endif
 
   _deployment_templates = {
     'greetd.toml.in': 'noctalia-greeter.toml',
-    'sysusers.conf.in': 'noctalia-greeter.sysusers',
     'tmpfiles.conf.in': 'noctalia-greeter.tmpfiles',
     'start.in': 'noctalia-greeter-start',
     'systemd.service.in': 'noctalia-greeter.service',
@@ -105,12 +99,12 @@ if get_option('deployment_profile')
       install_data(_deployment_outputs['noctalia-greeter.dinit'], install_dir: service_dir, rename: 'noctalia-greeter')
     endif
   endif
-  if get_option('deployment_sysusers_dir') != ''
-    install_data(_deployment_outputs['noctalia-greeter.sysusers'], install_dir: get_option('deployment_sysusers_dir'),
-      rename: 'noctalia-greeter.conf')
-  endif
   if get_option('deployment_tmpfiles_dir') != ''
     install_data(_deployment_outputs['noctalia-greeter.tmpfiles'], install_dir: get_option('deployment_tmpfiles_dir'),
       rename: 'noctalia-greeter.conf')
   endif
+  summary({
+    'Init adapter (change for non-systemd targets)': _deployment_native,
+    'Service directory': get_option('deployment_service_dir'),
+  }, section: 'Managed deployment')
 endif

@@ -12,7 +12,6 @@ import shlex
 
 TEMPLATES = {
     'greetd.toml.in': 'noctalia-greeter.toml',
-    'sysusers.conf.in': 'noctalia-greeter.sysusers',
     'tmpfiles.conf.in': 'noctalia-greeter.tmpfiles',
     'start.in': 'noctalia-greeter-start',
     'systemd.service.in': 'noctalia-greeter.service',
@@ -32,11 +31,8 @@ def quoted(value: str) -> str:
 def substitutions(args: argparse.Namespace) -> dict[str, str]:
     for field in ('user', 'group'):
         value = getattr(args, field)
-        pattern = r'[A-Za-z_][A-Za-z0-9_.-]*\$?'
-        if args.create_account:
-            pattern = r'[A-Za-z_][A-Za-z0-9_-]{0,30}'
-        if re.fullmatch(pattern, value) is None:
-            raise ValueError(f'{field} must be an account name supported by the selected declarations')
+        if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.-]*\$?', value) is None:
+            raise ValueError(f'{field} must be a valid account name')
     for field in ('pam_service', 'greeter_pam_service'):
         if re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', getattr(args, field)) is None:
             raise ValueError(f'{field} must be a PAM service name without path components')
@@ -68,13 +64,6 @@ def substitutions(args: argparse.Namespace) -> dict[str, str]:
 
     # greetd runs the command through a shell; TOML and shell quoting are distinct.
     command = shlex.quote(args.session)
-    account = ''
-    if args.create_account:
-        account = (
-            f'g {args.group} -\n'
-            f'u {args.user} -:{args.group} "Noctalia greeter" '
-            f'{quoted(args.state_dir.replace("%", "%%"))} -'
-        )
     return {
         'VT': str(args.vt),
         'USER': args.user,
@@ -84,7 +73,6 @@ def substitutions(args: argparse.Namespace) -> dict[str, str]:
         'GREETER_PAM_TOML': quoted(args.greeter_pam_service),
         'SESSION_TOML': quoted(command),
         'STATE_TMPFILES': quoted(args.state_dir.replace('%', '%%')),
-        'ACCOUNT_DECLARATION': account,
         'CONFIG_SH': shlex.quote(args.config),
         'STATE_SH': shlex.quote(args.state_dir),
         'PREPARE_SH': shlex.quote(args.prepare),
@@ -128,7 +116,6 @@ def main() -> None:
                   'openrc-dependencies', 'dinit-dependencies'):
         parser.add_argument('--' + field, required=True)
     parser.add_argument('--vt', type=int, required=True)
-    parser.add_argument('--create-account', action='store_true')
     args = parser.parse_args()
     try:
         values = substitutions(args)

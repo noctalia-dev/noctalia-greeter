@@ -64,7 +64,7 @@ resolve_greeter_user() {
 }
 
 # Use the same ensure-only state initializer as service startup. Account
-# provisioning and deliberate ownership migration belong to the administrator.
+# provisioning belongs to the platform; ownership migration is an administrator action.
 ensure_greeter_paths() {
   local greeter_user="${1:-greeter}"
   local helper
@@ -94,11 +94,10 @@ print_greetd_config_commands() {
   service_cmd="$(greetd_service_command)"
 
   echo "Configure greetd - copy and paste the block below."
+  echo "The selected account '${greeter_user}' must already be supplied by your platform's greetd integration."
   echo "On an existing greetd setup this replaces config.toml (a .bak copy is made first)."
   echo ""
   cat <<EOF
-sudo useradd -r -s /usr/bin/nologin -d /var/lib/noctalia-greeter ${greeter_user} 2>/dev/null || true
-
 sudo cp -a /etc/greetd/config.toml /etc/greetd/config.toml.bak 2>/dev/null || true
 sudo tee /etc/greetd/config.toml >/dev/null <<'GREETD_CONFIG'
 [terminal]

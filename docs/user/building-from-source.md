@@ -117,9 +117,14 @@ select that service using your init system. State initialization uses the
 chosen account's actual primary group and preserves existing files and ownership.
 
 For distribution packaging or a custom native integration, see
-[managed deployment options](../../PACKAGING.md#managed-deployment). They require
-explicit account, PAM, service-directory and prerequisite choices; a plain
-`meson install` does not enable a login service.
+[managed deployment options](../../PACKAGING.md#build-the-service-integration).
+The generated profile defaults to `greeter:greeter`, with optional
+`deployment_user` and `deployment_group` overrides for the distro-provided
+account, which must already exist; Noctalia does not create accounts.
+With `deployment_profile=true`, `deployment_init` defaults to `systemd`; select
+`openrc`, `runit`, `dinit`, or `none` for another init (`none` leaves service/config
+installation to the package). Select native PAM, service-directory and
+prerequisite settings; `meson install` does not enable a login service.
 
 The source checkout's `just install` also runs the setup script, which edits
 PAM. Use the Meson install command above for installation alone. See

@@ -7,22 +7,18 @@ option(
 
 option('deployment_profile', type: 'boolean', value: false,
   description: 'Generate a managed deployment profile and configure helper defaults')
-option('deployment_init', type: 'combo', choices: ['none', 'systemd', 'openrc', 'runit', 'dinit'], value: 'none',
-  description: 'Native integration to install; none leaves services/config uninstalled')
+option('deployment_init', type: 'combo', choices: ['none', 'systemd', 'openrc', 'runit', 'dinit'], value: 'systemd',
+  description: 'Managed init adapter (default systemd); other targets must select openrc, runit, dinit or none')
 option('deployment_service_dir', type: 'string', value: '',
   description: 'Explicit native service installation directory')
-option('deployment_sysusers_dir', type: 'string', value: '',
-  description: 'Install optional account declaration here; empty disables installation')
 option('deployment_tmpfiles_dir', type: 'string', value: '',
   description: 'Install optional creation-only state declaration here; empty disables installation')
 option('legacy_tmpfiles', type: 'boolean', value: true,
   description: 'Install the legacy greeter:greeter state rule when no managed profile is selected')
-option('deployment_user', type: 'string', value: '',
-  description: 'Explicit greetd greeter account for the deployment profile')
-option('deployment_group', type: 'string', value: '',
+option('deployment_user', type: 'string', value: 'greeter',
+  description: 'Existing greeter account used in the generated greetd config')
+option('deployment_group', type: 'string', value: 'greeter',
   description: 'Actual primary group of the deployment account')
-option('deployment_create_account', type: 'boolean', value: false,
-  description: 'Declare a new package-owned account; leave false to reuse a dependency account')
 option('deployment_greetd', type: 'string', value: '/usr/bin/greetd',
   description: 'Absolute greetd executable path')
 option('deployment_config', type: 'string', value: '',

@@ -7,8 +7,9 @@ sidebar:
 import { Tabs, TabItem } from '@astrojs/starlight/components';
 
 Install the package, select the login service it provides, and reboot. A package
-with complete greetd integration prepares the account, configuration, PAM and
-state; skip the manual setup sections when yours does this.
+with complete greetd integration depends on the platform's greeter account and
+prepares configuration, PAM and state. Noctalia does not create accounts;
+skip the manual setup sections when your package provides this integration.
 
 Packages differ. Use the service named by your package's instructions:
 `noctalia-greeter` for a dedicated integration, or `greetd` when the package

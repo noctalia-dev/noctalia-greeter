@@ -30,21 +30,27 @@ optional for account metadata/avatars; Polkit is optional for appearance sync.
 ## Build the service integration
 
 The supplied service adapters are optional; the greeter can also use an existing
-greetd service or another init, such as Shepherd. This example installs our
-systemd adapter with `greeter:greeter`. Set the account, its actual primary group,
-paths and native init to match your package's providers:
+greetd service or another init, such as Shepherd. This example installs the
+default systemd adapter with the existing `greeter:greeter` account:
 
 ```sh
 meson setup build --prefix=/usr --sysconfdir=/etc --libexecdir=libexec \
   --buildtype=plain -Ddeployment_profile=true \
-  -Ddeployment_user=greeter -Ddeployment_group=greeter \
-  -Ddeployment_init=systemd -Ddeployment_service_dir=/usr/lib/systemd/system
+  -Ddeployment_service_dir=/usr/lib/systemd/system
 meson compile -C build
 meson test -C build --print-errorlogs
 ```
 
+**For a non-systemd target, set `-Ddeployment_init=openrc`, `runit`, `dinit`,
+or `none` explicitly.** Also change `deployment_service_dir` and prerequisites
+to match the target platform. `none` is for custom init integrations (for example Shepherd) it skips installation of our service, launcher and greetd config.
+
 Stage `meson install -C build` using your package builder's `DESTDIR`.
 Keep `native_optimizations=false` for portable binaries.
+
+If the distro provides a different account or primary group, override
+`-Ddeployment_user=...` and `-Ddeployment_group=...` as needed. These select the
+existing account; Noctalia never creates users or groups.
 
 The profile installs `/etc/greetd/noctalia-greeter.toml`, the launcher
 `/usr/libexec/noctalia-greeter-start`, and one service under
@@ -52,18 +58,19 @@ The profile installs `/etc/greetd/noctalia-greeter.toml`, the launcher
 Full options are in [meson_options.txt](meson_options.txt).
 
 For a custom init integration, keep `deployment_profile=true` and use
-`deployment_init=none` (the default). Your package supplies the native service
+`-Ddeployment_init=none`. Your package supplies the native service
 and installs the generated config and launcher from `build/data/deployment/`;
 Meson does not install those files in this mode. Managed helpers still require
 the selected config. To retain an existing greetd setup without a managed
 profile, leave `deployment_profile=false` (the default); see below.
 
-| `deployment_init` | Installed service relative to `deployment_service_dir` | Prerequisite input |
-| --- | --- | --- |
-| `systemd` | `noctalia-greeter.service` | `deployment_systemd_dependencies` |
-| `openrc` | `noctalia-greeter` | `deployment_openrc_dependencies` |
-| `runit` | `noctalia-greeter/{run,finish,log/run}` | `deployment_runit_dependencies` |
-| `dinit` | `noctalia-greeter` | `deployment_dinit_dependencies` |
+| `deployment_init`   | Installed service relative to `deployment_service_dir` | Prerequisite input                |
+| ------------------- | ------------------------------------------------------ | --------------------------------- |
+| `systemd` (default) | `noctalia-greeter.service`                             | `deployment_systemd_dependencies` |
+| `openrc`            | `noctalia-greeter`                                     | `deployment_openrc_dependencies`  |
+| `runit`             | `noctalia-greeter/{run,finish,log/run}`                | `deployment_runit_dependencies`   |
+| `dinit`             | `noctalia-greeter`                                     | `deployment_dinit_dependencies`   |
+| `none`              | None; package supplies its own integration             | Package-defined                   |
 
 Set prerequisite arrays for the native D-Bus, seat/runtime and logging services
 used by your profile. Runit takes absolute paths of **already enabled** service
@@ -71,25 +78,26 @@ directories and checks readiness with `sv`; it does not enable them. OpenRC and
 runit use `deployment_logger` for syslog; systemd uses the journal and dinit its
 log buffer. Native service directories and dependency names vary by platform.
 
-| Other inputs | Default / purpose |
-| --- | --- |
-| `deployment_greetd` | `/usr/bin/greetd`; adjust for the native executable |
-| `deployment_config` | `<sysconfdir>/greetd/noctalia-greeter.toml` |
-| `deployment_state_dir` | `/var/lib/noctalia-greeter`; see sync restrictions below |
-| `deployment_vt` | `1`; coordinate with native getty/display-manager selection |
-| `deployment_pam_service` | `greetd`, for authenticated user sessions |
-| `deployment_greeter_pam_service` | `greetd-greeter`, for the greeter session |
-| `deployment_pam_dirs` | Override PAM lookup; otherwise sysconfdir's `pam.d`, `/etc/pam.d`, `/usr/lib/pam.d` |
-| `deployment_openrc_run`, `deployment_runit_sv`, `deployment_logger` | Native executable paths |
-| `timezone_data_dir` | Optional absolute zoneinfo path; leave unset for GLib's normal lookup |
+| Other inputs                                                        | Default / purpose                                                                   |
+| ------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `deployment_user`, `deployment_group`                               | `greeter`, `greeter`; override for the native account and its actual primary group  |
+| `deployment_greetd`                                                 | `/usr/bin/greetd`; adjust for the native executable                                 |
+| `deployment_config`                                                 | `<sysconfdir>/greetd/noctalia-greeter.toml`                                         |
+| `deployment_state_dir`                                              | `/var/lib/noctalia-greeter`; see sync restrictions below                            |
+| `deployment_vt`                                                     | `1`; coordinate with native getty/display-manager selection                         |
+| `deployment_pam_service`                                            | `greetd`, for authenticated user sessions                                           |
+| `deployment_greeter_pam_service`                                    | `greetd-greeter`, for the greeter session                                           |
+| `deployment_pam_dirs`                                               | Override PAM lookup; otherwise sysconfdir's `pam.d`, `/etc/pam.d`, `/usr/lib/pam.d` |
+| `deployment_openrc_run`, `deployment_runit_sv`, `deployment_logger` | Native executable paths                                                             |
+| `timezone_data_dir`                                                 | Optional absolute zoneinfo path; leave unset for GLib's normal lookup               |
 
 ## Package hooks and service selection
 
-1. **Provision the account first.** Depend on the native greetd account provider,
-   or create a missing package-owned, non-root disabled system account through native
-   account hooks. Preserve existing account properties and use its actual
-   primary GID; report unrelated name collisions. The preparation helper does
-   not create users or choose between familiar account names.
+1. **Require the existing account.** Depend on the native greetd account provider
+   and ensure the selected non-root account is available before preparation.
+   Preserve its properties and use its actual primary GID; report unrelated name
+   collisions. Noctalia supplies no account-creation hooks or declarations;
+   preparation fails if the selected account is missing.
 2. **Supply both PAM roles** through reviewed native policy. Configure login
    sessions' runtime directory and seat/device access through the platform's
    logind/elogind, seatd/runtime, turnstile or equivalent integration. Preparation
@@ -106,6 +114,7 @@ log buffer. Native service directories and dependency names vary by platform.
    config files `0644`. Existing files, symlinks and metadata are preserved;
    ownership conflicts require explicit migration; do not silently change owners.
    Keep mutable state out of the package payload.
+
 4. **Preserve configuration.** Mark `/etc/greetd/noctalia-greeter.toml` as a
    preserved configuration file in your package manager, including on removal.
    Keep it and its parent directories root-controlled, not group/world-writable.
@@ -123,12 +132,10 @@ log buffer. Native service directories and dependency names vary by platform.
    native service removal hooks without deleting shared data or resetting user
    choices.
 
-Optional account declarations require both `deployment_create_account=true`
-and `deployment_sysusers_dir`; enable them only for an account your package
-owns. `deployment_tmpfiles_dir` optionally installs a creation-only state rule
-for a compatible tmpfiles implementation.
-Ensure native account/tmpfiles hooks run in order; neither tool is required for
-shared preparation. Managed profiles omit the legacy hardcoded tmpfiles rule.
+`deployment_tmpfiles_dir` optionally installs a creation-only state rule for a
+compatible tmpfiles implementation. The selected account must already exist;
+tmpfiles is not required for shared preparation. Managed profiles omit the
+legacy hardcoded tmpfiles rule.
 
 **SELinux:** keep the systemd unit's direct greetd `ExecStart` and preflight
 `ExecStartPre` so native domain transitions work. Supply native display-manager
