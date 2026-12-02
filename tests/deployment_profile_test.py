@@ -20,6 +20,7 @@ GENERATOR = ROOT / 'tools/generate-deployment-profile.py'
 TEMPLATES = ROOT / 'data/deployment'
 PYTHON = sys.executable
 MESON = shutil.which('meson')
+PKG_CONFIG = shutil.which('pkg-config')
 
 
 class ProfileTests(unittest.TestCase):
@@ -288,9 +289,28 @@ class MesonProfileTests(unittest.TestCase):
         shutil.copy(GENERATOR, self.source / 'tools')
         shutil.copy(ROOT / 'tools/install-deployment-config.py', self.source / 'tools')
         self.build = self.directory / 'build'
+        self.pkgconfig = self.directory / 'pkgconfig'
+        self.pkgconfig.mkdir()
+        # Isolate all metadata searches from the real host, including missing-metadata cases.
+        self.environment = os.environ | {
+            'PKG_CONFIG_PATH': '', 'PKG_CONFIG_LIBDIR': str(self.pkgconfig), 'PKG_CONFIG_SYSROOT_DIR': '',
+        }
+        if PKG_CONFIG:
+            self.environment['PKG_CONFIG'] = PKG_CONFIG
+        for name in ('PKG_CONFIG_FOR_BUILD', 'PKG_CONFIG_PATH_FOR_BUILD'):
+            self.environment.pop(name, None)
+
+    def write_systemd_metadata(self, unit_dir: str | None, directory: Path | None = None) -> None:
+        directory = directory or self.pkgconfig
+        directory.mkdir(parents=True, exist_ok=True)
+        variable = 'systemdsystemunitdir=' + unit_dir + '\n' if unit_dir is not None else ''
+        (directory / 'systemd.pc').write_text(
+            variable + 'Name: systemd\nDescription: Test unit-directory metadata\nVersion: 1\n'
+        )
 
     def command(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-        return subprocess.run([MESON, *args], capture_output=True, text=True, check=check, timeout=20)
+        return subprocess.run([MESON, *args], env=self.environment,
+                              capture_output=True, text=True, check=check, timeout=20)
 
     def test_opt_in_profile_uses_meson_directories_and_installs_nothing(self) -> None:
         self.command('setup', str(self.build), str(self.source), '--prefix=/opt/noctalia test',
@@ -313,15 +333,16 @@ class MesonProfileTests(unittest.TestCase):
         self.assertIn('depends-on = site-boot', (generated / 'noctalia-greeter.dinit').read_text())
         self.assertEqual(json.loads(self.command('introspect', str(self.build), '--installed').stdout), {})
 
+    @unittest.skipUnless(PKG_CONFIG, 'pkg-config is needed for systemd metadata checks')
     def test_profile_is_opt_in_and_native_install_defaults_to_systemd_and_greeter(self) -> None:
+        self.write_systemd_metadata('/usr/lib/systemd/system')
         self.command('setup', str(self.build), str(self.source))
         self.command('compile', '-C', str(self.build))
         self.assertFalse((self.build / 'data/deployment/noctalia-greeter.toml').exists())
         self.assertEqual(json.loads(self.command('introspect', str(self.build), '--installed').stdout), {})
         build = self.directory / 'native-defaults'
         self.command('setup', str(build), str(self.source), '--prefix=/usr',
-                     '--sysconfdir=/etc', '--libexecdir=libexec', '-Ddeployment_profile=true',
-                     '-Ddeployment_service_dir=/usr/lib/systemd/system')
+                     '--sysconfdir=/etc', '--libexecdir=libexec', '-Ddeployment_profile=true')
         stage = self.directory / 'stage'
         self.command('install', '-C', str(build), '--destdir', str(stage), '--no-rebuild')
         config = tomllib.loads((stage / 'etc/greetd/noctalia-greeter.toml').read_text())
@@ -336,6 +357,8 @@ class MesonProfileTests(unittest.TestCase):
         self.assertFalse((stage / 'etc/passwd').exists())
 
     def test_native_installations_preserve_config_and_remain_disabled(self) -> None:
+        # Explicit paths must win even when metadata declares a different directory.
+        self.write_systemd_metadata('/metadata/systemd/system')
         for native, service_name in (
             ('systemd', 'noctalia-greeter.service'), ('openrc', 'noctalia-greeter'),
             ('runit', 'noctalia-greeter/run'), ('dinit', 'noctalia-greeter'),
@@ -396,12 +419,14 @@ class MesonProfileTests(unittest.TestCase):
         self.assertFalse((stage / 'etc/greetd/noctalia-greeter.toml').exists())
 
     def test_invalid_installation_inputs_are_rejected(self) -> None:
+        self.write_systemd_metadata('/metadata/systemd/system')
         for number, arguments in enumerate((
             ['-Ddeployment_init=systemd', '-Ddeployment_service_dir=/site'],
-            ['-Ddeployment_profile=true'],
             ['-Ddeployment_profile=true', '-Ddeployment_user='],
             ['-Ddeployment_profile=true', '-Ddeployment_group='],
             ['-Ddeployment_profile=true', '-Ddeployment_user=_site', '-Ddeployment_group=primary', '-Ddeployment_init=runit'],
+            ['-Ddeployment_profile=true', '-Ddeployment_init=openrc'],
+            ['-Ddeployment_profile=true', '-Ddeployment_init=dinit'],
             ['-Ddeployment_profile=true', '-Ddeployment_init=none', '-Ddeployment_tmpfiles_dir=relative'],
             ['-Ddeployment_profile=true', '-Ddeployment_init=none', '-Ddeployment_sysusers_dir=/usr/lib/sysusers.d'],
             ['-Ddeployment_profile=true', '-Ddeployment_init=none', '-Ddeployment_create_account=true'],
@@ -410,11 +435,64 @@ class MesonProfileTests(unittest.TestCase):
                 result = self.command('setup', str(self.directory / ('invalid-' + str(number))),
                                       str(self.source), *arguments, check=False)
                 self.assertNotEqual(result.returncode, 0)
-                if arguments == ['-Ddeployment_profile=true']:
-                    self.assertIn('deployment_init=systemd requires an explicit deployment_service_dir', result.stdout)
-                    self.assertIn('deployment_init=none', result.stdout)
+                if any(argument in ('-Ddeployment_init=openrc', '-Ddeployment_init=runit', '-Ddeployment_init=dinit') for argument in arguments):
+                    self.assertIn('requires an explicit deployment_service_dir', result.stdout)
                 if any(argument.startswith(('-Ddeployment_sysusers_dir=', '-Ddeployment_create_account=')) for argument in arguments):
                     self.assertIn('Unknown option', result.stdout)
+
+    @unittest.skipUnless(PKG_CONFIG, 'pkg-config is needed for systemd metadata checks')
+    def test_systemd_metadata_must_supply_an_absolute_unit_directory(self) -> None:
+        for number, (kind, directory) in enumerate((
+            ('missing-package', None), ('missing-variable', None), ('empty-variable', ''),
+            ('relative-path', 'lib/systemd/system'), ('parent-path', '/usr/lib/../systemd/system'),
+            ('missing-program', '/metadata/systemd/system'),
+        )):
+            with self.subTest(metadata=kind):
+                if kind != 'missing-package':
+                    self.write_systemd_metadata(directory)
+                if kind == 'missing-program':
+                    self.environment['PKG_CONFIG'] = str(self.directory / 'absent-pkg-config')
+                result = self.command('setup', str(self.directory / ('metadata-' + str(number))),
+                                      str(self.source), '-Ddeployment_profile=true', check=False)
+                self.assertNotEqual(result.returncode, 0)
+                if kind in ('missing-package', 'missing-variable', 'empty-variable', 'missing-program'):
+                    self.assertIn('systemdsystemunitdir', result.stdout)
+                    self.assertIn('-Ddeployment_service_dir', result.stdout)
+                else:
+                    self.assertIn('deployment_service_dir must be an absolute installation directory', result.stdout)
+        # A supplied directory must remain usable without pkg-config itself.
+        self.command('setup', str(self.directory / 'override-without-pkg-config'), str(self.source),
+                     '-Ddeployment_profile=true', '-Ddeployment_service_dir=/explicit/systemd/system')
+
+    @unittest.skipUnless(PKG_CONFIG, 'pkg-config is needed for cross-build metadata checks')
+    def test_cross_build_uses_only_target_systemd_metadata(self) -> None:
+        build_metadata = self.directory / 'build-pkgconfig'
+        target_metadata = self.directory / 'target-pkgconfig'
+        self.write_systemd_metadata('/build-machine/systemd/system', build_metadata)
+        self.write_systemd_metadata('/target vendor/systemd/system', target_metadata)
+        native = self.directory / 'native.ini'
+        native.write_text(
+            f'[binaries]\npkg-config = {PKG_CONFIG!r}\n'
+            f'[built-in options]\npkg_config_path = [{str(build_metadata)!r}]\n'
+        )
+        cross = self.directory / 'cross.ini'
+        cross.write_text(
+            f'[binaries]\npkg-config = {PKG_CONFIG!r}\n'
+            f'[properties]\npkg_config_libdir = [{str(target_metadata)!r}]\n'
+            "[host_machine]\nsystem = 'linux'\ncpu_family = 'aarch64'\ncpu = 'armv8'\nendian = 'little'\n"
+        )
+        self.command('setup', str(self.build), str(self.source), '-Ddeployment_profile=true',
+                     '--native-file', str(native), '--cross-file', str(cross))
+        stage = self.directory / 'stage'
+        self.command('install', '-C', str(self.build), '--destdir', str(stage), '--no-rebuild')
+        self.assertTrue((stage / 'target vendor/systemd/system/noctalia-greeter.service').is_file())
+        self.assertFalse((stage / 'build-machine').exists())
+        (target_metadata / 'systemd.pc').unlink()
+        result = self.command('setup', str(self.directory / 'missing-target-build'), str(self.source),
+                              '-Ddeployment_profile=true', '--native-file', str(native),
+                              '--cross-file', str(cross), check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('systemd deployment requires target pkg-config metadata', result.stdout)
 
 
 if __name__ == '__main__':

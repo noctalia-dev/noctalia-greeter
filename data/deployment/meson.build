@@ -1,6 +1,7 @@
 _deployment_config = ''
 _deployment_state = '/var/lib/noctalia-greeter'
 _deployment_native = get_option('deployment_init')
+_deployment_service_dir = get_option('deployment_service_dir')
 if not get_option('deployment_profile') and (get_option('deployment_service_dir') != '' or get_option('deployment_tmpfiles_dir') != '')
   error('deployment installation requires deployment_profile=true')
 endif
@@ -8,12 +9,27 @@ if get_option('deployment_profile')
   if get_option('deployment_user') == '' or get_option('deployment_group') == ''
     error('deployment_user and deployment_group must not be empty')
   endif
-  if _deployment_native != 'none' and get_option('deployment_service_dir') == ''
+  if _deployment_native == 'systemd' and _deployment_service_dir == ''
+    # Query the target's metadata, including when cross-compiling; never guess a distro path.
+    _deployment_systemd = dependency('systemd', method: 'pkg-config', native: false,
+      required: false, allow_fallback: false)
+    if _deployment_systemd.found()
+      _deployment_service_dir = _deployment_systemd.get_variable(
+        pkgconfig: 'systemdsystemunitdir', default_value: '')
+    endif
+    if _deployment_service_dir == ''
+      error('systemd deployment requires target pkg-config metadata with systemdsystemunitdir; ' +
+        'install that metadata or set -Ddeployment_service_dir to the target unit directory')
+    endif
+  endif
+  if _deployment_native != 'none' and _deployment_service_dir == ''
     error('deployment_init=' + _deployment_native + ' requires an explicit deployment_service_dir; ' +
       'for another init set deployment_init=openrc, deployment_init=runit, deployment_init=dinit or deployment_init=none')
   endif
-  foreach directory : ['deployment_service_dir', 'deployment_tmpfiles_dir']
-    value = get_option(directory)
+  foreach directory, value : {
+    'deployment_service_dir': _deployment_service_dir,
+    'deployment_tmpfiles_dir': get_option('deployment_tmpfiles_dir'),
+  }
     if value != '' and (not value.startswith('/') or '..' in value.split('/'))
       error(directory + ' must be an absolute installation directory without parent components')
     endif
@@ -83,7 +99,7 @@ if get_option('deployment_profile')
       meson.current_build_dir() / 'noctalia-greeter.toml', _deployment_config)
     install_data(_deployment_outputs['noctalia-greeter-start'],
       install_dir: get_option('libexecdir'), install_mode: 'rwxr-xr-x')
-    service_dir = get_option('deployment_service_dir')
+    service_dir = _deployment_service_dir
     if _deployment_native == 'systemd'
       install_data(_deployment_outputs['noctalia-greeter.service'], install_dir: service_dir)
     elif _deployment_native == 'openrc'
@@ -105,6 +121,6 @@ if get_option('deployment_profile')
   endif
   summary({
     'Init adapter (change for non-systemd targets)': _deployment_native,
-    'Service directory': get_option('deployment_service_dir'),
+    'Service directory': _deployment_service_dir,
   }, section: 'Managed deployment')
 endif

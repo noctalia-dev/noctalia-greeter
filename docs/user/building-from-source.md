@@ -124,7 +124,10 @@ account, which must already exist; Noctalia does not create accounts.
 With `deployment_profile=true`, `deployment_init` defaults to `systemd`; select
 `openrc`, `runit`, `dinit`, or `none` for another init (`none` leaves service/config
 installation to the package). Select native PAM, service-directory and
-prerequisite settings; `meson install` does not enable a login service.
+prerequisite settings. Systemd obtains its service directory from the target's
+pkg-config metadata; `deployment_service_dir` overrides it and is required when
+that metadata is unavailable or when selecting OpenRC/runit/dinit.
+`meson install` does not enable a login service.
 
 The source checkout's `just install` also runs the setup script, which edits
 PAM. Use the Meson install command above for installation alone. See

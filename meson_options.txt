@@ -10,7 +10,7 @@ option('deployment_profile', type: 'boolean', value: false,
 option('deployment_init', type: 'combo', choices: ['none', 'systemd', 'openrc', 'runit', 'dinit'], value: 'systemd',
   description: 'Managed init adapter (default systemd); other targets must select openrc, runit, dinit or none')
 option('deployment_service_dir', type: 'string', value: '',
-  description: 'Explicit native service installation directory')
+  description: 'Service directory override; empty uses systemd pkg-config metadata, required for OpenRC/runit/dinit')
 option('deployment_tmpfiles_dir', type: 'string', value: '',
   description: 'Install optional creation-only state declaration here; empty disables installation')
 option('legacy_tmpfiles', type: 'boolean', value: true,

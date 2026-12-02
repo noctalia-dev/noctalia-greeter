@@ -35,15 +35,23 @@ default systemd adapter with the existing `greeter:greeter` account:
 
 ```sh
 meson setup build --prefix=/usr --sysconfdir=/etc --libexecdir=libexec \
-  --buildtype=plain -Ddeployment_profile=true \
-  -Ddeployment_service_dir=/usr/lib/systemd/system
+  --buildtype=plain -Ddeployment_profile=true
 meson compile -C build
 meson test -C build --print-errorlogs
 ```
 
 **For a non-systemd target, set `-Ddeployment_init=openrc`, `runit`, `dinit`,
-or `none` explicitly.** Also change `deployment_service_dir` and prerequisites
-to match the target platform. `none` is for custom init integrations (for example Shepherd) it skips installation of our service, launcher and greetd config.
+or `none` explicitly.** OpenRC/runit/dinit also require `deployment_service_dir`
+and native prerequisite settings. `none` is for custom init integrations, such
+as Shepherd; it needs no service directory and skips installation of our service,
+launcher and greetd config.
+
+For systemd, the unit directory comes from the target's `systemd.pc` variable
+`systemdsystemunitdir`. Install that pkg-config metadata in the build environment,
+or override it with `-Ddeployment_service_dir=/usr/lib/systemd/system` (adjust for
+the target). Explicit overrides always win. Cross-builds use Meson's target
+pkg-config configuration; missing metadata requires an override, with no guessed
+directory.
 
 Stage `meson install -C build` using your package builder's `DESTDIR`.
 Keep `native_optimizations=false` for portable binaries.
@@ -54,7 +62,7 @@ existing account; Noctalia never creates users or groups.
 
 The profile installs `/etc/greetd/noctalia-greeter.toml`, the launcher
 `/usr/libexec/noctalia-greeter-start`, and one service under
-`deployment_service_dir`, which is required when selecting a supplied adapter.
+the resolved service directory.
 Full options are in [meson_options.txt](meson_options.txt).
 
 For a custom init integration, keep `deployment_profile=true` and use
