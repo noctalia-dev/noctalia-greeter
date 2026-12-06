@@ -2,7 +2,7 @@
 
 # Configure debug build dir
 configure:
-  meson setup build --reconfigure
+  meson setup build -Doptimization=g --reconfigure
 
 # Default target: build debug
 build: configure
@@ -93,7 +93,7 @@ run-local: build
 
 # Configure AddressSanitizer build dir
 configure-asan:
-  meson setup build-asan --buildtype=debug -Db_sanitize=address -Db_lundef=false --reconfigure
+  meson setup build-asan --buildtype=debug -Doptimization=g -Db_sanitize=address -Db_lundef=false --reconfigure
 
 # Build AddressSanitizer variant
 build-asan: configure-asan

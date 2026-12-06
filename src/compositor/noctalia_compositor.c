@@ -2613,17 +2613,18 @@ static bool dir_has_cursor_theme(const char* dir) {
 
 // accepts either an icon directory or a package/prefix root containing share/icons;
 // colon-separated lists are passed through untouched
-static void resolve_cursor_path(char* path, size_t path_size) {
-  if (strchr(path, ':') != NULL || dir_has_cursor_theme(path)) {
-    return;
-  }
+static void set_cursor_path(const char* path) {
   char nested[PATH_MAX];
-  if (snprintf(nested, sizeof(nested), "%s/share/icons", path) < (int)sizeof(nested) && dir_has_cursor_theme(nested)) {
-    wlr_log(WLR_INFO, "cursor path: using %s", nested);
-    snprintf(path, path_size, "%s", nested);
-    return;
+  if (strchr(path, ':') == NULL && !dir_has_cursor_theme(path)) {
+    int length = snprintf(nested, sizeof(nested), "%s/share/icons", path);
+    if (length >= 0 && (size_t)length < sizeof(nested) && dir_has_cursor_theme(nested)) {
+      wlr_log(WLR_INFO, "cursor path: using %s", nested);
+      path = nested;
+    } else {
+      wlr_log(WLR_ERROR, "cursor path '%s' (or its share/icons) has no cursor theme; using it as given", path);
+    }
   }
-  wlr_log(WLR_ERROR, "cursor path '%s' (or its share/icons) has no cursor theme; using it as given", path);
+  setenv("XCURSOR_PATH", path, 1);
 }
 
 #define DISPLAY_GPU_WAIT_ATTEMPTS 20
@@ -2805,8 +2806,7 @@ int main(int argc, char** argv) {
   }
 
   if (server.cursor_path[0] != '\0') {
-    resolve_cursor_path(server.cursor_path, sizeof(server.cursor_path));
-    setenv("XCURSOR_PATH", server.cursor_path, 1);
+    set_cursor_path(server.cursor_path);
   }
 
   server.cursor_mgr = wlr_xcursor_manager_create(cursor_theme, cursor_size);
