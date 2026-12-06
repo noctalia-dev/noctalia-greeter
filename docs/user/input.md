@@ -165,7 +165,7 @@ size = 24
 path = "/usr/share/icons"
 ```
 
-If the path contains no cursor theme (no `<path>/*/cursors` directory, for any theme name), the greeter also tries `<path>/share/icons`, so a package or prefix root (such as a Nix store path) works too. If neither contains any cursor theme, an error is logged and the path is used as given. A colon-separated list of directories is used as is, without this check.
+If the path contains no cursor theme (no `<path>/*/cursors` directory, for any theme name), the greeter also tries `<path>/share/icons`, so a package or prefix root (such as a Nix store path) works too. When it finds a theme there, it sets `XCURSOR_PATH` to the full `<path>/share/icons` directory. If neither contains any cursor theme, an error is logged and the path is used as given. A colon-separated list of directories is used as is, without this check.
 
 The path must be readable by the greetd session user. A cursor theme installed only in your personal home directory is normally unavailable to the greeter.
 

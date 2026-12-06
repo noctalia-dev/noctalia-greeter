@@ -59,7 +59,7 @@ namespace greeter::appearance {
       if (!name.starts_with(kWallpaperTemporaryPrefix) || name.size() != kWallpaperTemporaryPrefix.size() + 6U) {
         return false;
       }
-      for (const unsigned char ch : name.substr(kWallpaperTemporaryPrefix.size())) {
+      for (const char ch : name.substr(kWallpaperTemporaryPrefix.size())) {
         if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'))) {
           return false;
         }

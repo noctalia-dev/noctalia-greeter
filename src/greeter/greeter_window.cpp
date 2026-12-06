@@ -3,7 +3,6 @@
 #include "core/log.h"
 #include "fractional-scale-v1-client-protocol.h"
 #include "greeter/greeter_surface.h"
-#include "render/gl_shared_context.h"
 #include "render/render_context.h"
 #include "render/scene/node.h"
 #include "viewporter-client-protocol.h"
@@ -37,10 +36,8 @@ namespace {
   };
 } // namespace
 
-GreeterWindow::GreeterWindow(
-    WaylandClient& client, GlSharedContext& gl, RenderContext& renderContext, GreeterSurface& surface
-)
-    : m_client(client), m_gl(gl), m_renderContext(renderContext), m_greeterSurface(surface) {}
+GreeterWindow::GreeterWindow(WaylandClient& client, RenderContext& renderContext, GreeterSurface& surface)
+    : m_client(client), m_renderContext(renderContext), m_greeterSurface(surface) {}
 
 GreeterWindow::~GreeterWindow() {
   destroyRoleObjects();
@@ -190,7 +187,7 @@ void GreeterWindow::applySurfaceScale() {
   if (useFractional) {
     wl_surface_set_buffer_scale(m_wlSurface, 1);
     if (m_width > 0 && m_height > 0) {
-      wp_viewport_set_destination(m_viewport, m_width, m_height);
+      wp_viewport_set_destination(m_viewport, static_cast<std::int32_t>(m_width), static_cast<std::int32_t>(m_height));
     }
     m_bufferScale = 1;
     return;

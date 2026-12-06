@@ -39,13 +39,13 @@ pangocairo_dep     = dependency('pangocairo')
 pangoft2_dep       = dependency('pangoft2')
 librsvg_dep        = dependency('librsvg-2.0')
 libxml2_dep        = dependency('libxml-2.0')
-glib_dep           = dependency('glib-2.0')
+glib_dep           = dependency('glib-2.0', include_type: 'system')
 gobject_dep        = dependency('gobject-2.0')
 gio_dep            = dependency('gio-2.0')
 wayland_server_dep = dependency('wayland-server')
 tomlplusplus_dep   = dependency('tomlplusplus')
 nlohmann_dep       = dependency('nlohmann_json')
-wlroots_dep = dependency('wlroots-0.20')
+wlroots_dep = dependency('wlroots-0.20', include_type: 'system')
 libinput_dep = dependency('libinput')
 
 egl_dep = dependency('egl', required: false)
@@ -571,7 +571,7 @@ greeter_user_switch_test = executable(
   dependencies: _greeter_dependencies + [dependency('threads')],
   include_directories: _greeter_inc,
   cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
-  link_args: ['-Wl,--wrap=wl_proxy_add_listener', '-Wl,--wrap=poll'],
+  link_args: ['-Wl,--wrap=wl_proxy_add_listener', '-Wl,--wrap=wl_display_get_fd'],
   build_by_default: false,
 )
 

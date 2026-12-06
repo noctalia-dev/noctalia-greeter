@@ -29,7 +29,7 @@ namespace {
 
   std::vector<GreeterWindow*> windows;
   WaylandSeat* seat = nullptr;
-  std::atomic<unsigned> pollCount{0};
+  std::atomic<unsigned> eventLoopIterations{0};
 
   void require(bool condition, const char* message) {
     if (!condition) {
@@ -41,11 +41,11 @@ namespace {
   // the bounded test step ends; input and auth handling stay on the main thread.
   void pump(Greeter& greeter, WaylandClient& client) {
     std::atomic<bool> stop{false};
-    const auto before = pollCount.load();
+    const auto before = eventLoopIterations.load();
     std::jthread wake([&](std::stop_token token) {
-      // Let the event loop enter poll at least once, even on a busy builder.
+      // Wait until the event loop prepares its poll descriptors, even on a busy builder.
       // The synthetic greetd reply is already readable before pump is called.
-      while (pollCount.load() == before) {
+      while (eventLoopIterations.load() == before) {
         if (token.stop_requested()) {
           return;
         }
@@ -189,8 +189,9 @@ allow_empty_password = true
   void key(Greeter& greeter, std::uint32_t symbol) { greeter.onKeyboardEvent(symbol, 0, 0, true, false); }
 
   void type(Greeter& greeter, std::string_view text) {
-    for (const unsigned char ch : text) {
-      greeter.onKeyboardEvent(ch, ch, 0, true, false);
+    for (const char ch : text) {
+      const auto byte = static_cast<unsigned char>(ch);
+      greeter.onKeyboardEvent(byte, byte, 0, true, false);
     }
   }
 
@@ -210,9 +211,9 @@ allow_empty_password = true
     server.reply(greeter, client, {{"type", "success"}});
     server.request("start_session");
     server.reply(greeter, client, {{"type", "success"}});
-    const auto before = pollCount.load();
+    const auto before = eventLoopIterations.load();
     pump(greeter, client);
-    require(pollCount.load() == before, "greeter kept running after session handoff");
+    require(eventLoopIterations.load() == before, "greeter kept running after session handoff");
     server.noRequest();
   }
 
@@ -270,9 +271,9 @@ allow_empty_password = true
     if (stage == "handoff") {
       server.noRequest();
       server.reply(greeter, client, {{"type", "success"}});
-      const auto before = pollCount.load();
+      const auto before = eventLoopIterations.load();
       pump(greeter, client);
-      require(pollCount.load() == before, "account change swallowed the terminal handoff");
+      require(eventLoopIterations.load() == before, "account change swallowed the terminal handoff");
       return;
     }
     if (stage != "prompt-waiting" && stage != "cancel-reselect" && stage != "error-cancel-pending") {
@@ -341,10 +342,12 @@ extern "C" int __wrap_wl_proxy_add_listener(wl_proxy* proxy, void (**implementat
   return __real_wl_proxy_add_listener(proxy, implementation, data);
 }
 
-extern "C" int __real_poll(pollfd*, nfds_t, int);
-extern "C" int __wrap_poll(pollfd* descriptors, nfds_t count, int timeout) {
-  ++pollCount;
-  return __real_poll(descriptors, count, timeout);
+// The event loop requests the display fd once per iteration. Fortified libc
+// builds can route poll through a different symbol.
+extern "C" int __real_wl_display_get_fd(wl_display* display);
+extern "C" int __wrap_wl_display_get_fd(wl_display* display) {
+  ++eventLoopIterations;
+  return __real_wl_display_get_fd(display);
 }
 
 int main(int argc, char** argv) {

@@ -215,7 +215,7 @@ int Greeter::run(WaylandClient& client, const std::atomic<bool>& shutdownRequest
     const int pollResult = poll(pfds, static_cast<nfds_t>(pollCount), pollTimeout);
     if (pollResult > 0) {
       if (glibIndex >= 0 && pfds[glibIndex].revents != 0) {
-        glibPoll.revents = pfds[glibIndex].revents;
+        glibPoll.revents = static_cast<gushort>(pfds[glibIndex].revents);
         resumeMonitor.checkDispatch(glibPriority, glibPoll);
       }
       if ((pfds[0].revents & POLLIN) != 0) {
@@ -324,7 +324,7 @@ void Greeter::syncOutputWindows() {
       view.surface->setGreetdUnavailable("Login service is unavailable. Restart greetd.");
     }
 
-    view.window = std::make_unique<GreeterWindow>(*m_client, m_glSharedContext, *m_renderContext, *view.surface);
+    view.window = std::make_unique<GreeterWindow>(*m_client, *m_renderContext, *view.surface);
     view.surface->setWindow(view.window.get());
 
     if (!view.window->createSurface()) {

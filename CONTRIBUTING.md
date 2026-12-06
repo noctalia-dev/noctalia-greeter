@@ -31,6 +31,9 @@ just lint
 `just build` configures and compiles the debug build in `build/`. `just format` changes C++ files, while
 `just format-check` checks them without modifying the working tree. `just lint` runs cppcheck over `src/`.
 
+The debug and AddressSanitizer recipes use `-Og` so toolchains that enable `_FORTIFY_SOURCE` can keep their checks
+active. For the same setting in a manual Meson debug build, pass `-Doptimization=g` to `meson setup`.
+
 Useful build variants and run targets:
 
 ```sh
