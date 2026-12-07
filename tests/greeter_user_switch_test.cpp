@@ -221,8 +221,16 @@ allow_empty_password = true
     server.noRequest();
   }
 
+  // Stages that exercise auto_start_pam need the password step's PAM started unasked.
+  [[nodiscard]] bool autoStartStage(std::string_view stage) {
+    return stage == "scan-retry"
+        || stage == "mirror-prompt"
+        || stage == "cross-surface-input"
+        || stage == "cross-surface-restart";
+  }
+
   void testSwitch(std::string_view stage) {
-    FakeGreetd server(stage == "scan-retry" || stage == "mirror-prompt");
+    FakeGreetd server(autoStartStage(stage));
     WaylandClient client;
     require(client.connect(), "Wayland connection failed");
     Greeter greeter;
@@ -255,6 +263,41 @@ allow_empty_password = true
       require(windows[0]->greeterSurface().statusText() == "Test prompt", "prompt did not reach the first display");
       require(windows[1]->greeterSurface().statusText() == "Test prompt", "prompt did not reach the second display");
       server.request("post_auth_message_response");
+      finish(server, greeter, client);
+      return;
+    }
+    if (stage == "cross-surface-input") {
+      // A password submitted on the second display joins the first display's attempt.
+      server.request("create_session");
+      server.prompt(greeter, client, "info");
+      server.request("post_auth_message_response");
+      focusOutput(1);
+      submit(greeter, "queued-on-second-display");
+      server.noRequest(); // still scanning, so the password is only queued
+      server.prompt(greeter, client, "secret");
+      require(server.request("post_auth_message_response").at("response") == "queued-on-second-display",
+          "a password queued on the second display did not reach the owning attempt");
+      server.prompt(greeter, client, "secret");
+      submit(greeter, "typed-on-second-display");
+      require(server.request("post_auth_message_response").at("response") == "typed-on-second-display",
+          "a password submitted at the prompt on the second display did not reach the owning attempt");
+      finish(server, greeter, client);
+      return;
+    }
+    if (stage == "cross-surface-restart") {
+      // An account selected on the second display restarts the scan after the cancel ack.
+      server.request("create_session");
+      selectUser(greeter, 1, "dummy-user-01");
+      submit(greeter, "queued-on-second-display");
+      server.noRequest(); // the cancel still waits for the stale reply
+      server.prompt(greeter, client, "info");
+      server.request("cancel_session");
+      server.reply(greeter, client, {{"type", "success"}});
+      const auto create = server.request("create_session");
+      require(create.at("username") == "dummy-user-01", "the restarted scan used the previous account");
+      server.prompt(greeter, client, "secret");
+      require(server.request("post_auth_message_response").at("response") == "queued-on-second-display",
+         "the password queued during cancellation did not reach the restarted attempt");
       finish(server, greeter, client);
       return;
     }
@@ -331,34 +374,30 @@ allow_empty_password = true
       server.noRequest();
     }
     if (stage == "reselect-before-ack") {
-      // Reselecting while the cancel ack is outstanding keeps authentication
-      // ownership here: the other output cannot begin authentication and the
-      // shared client must not disconnect.
+      // Reselecting before the ack keeps ownership here; the other display's
+      // submission is carried instead.
       focusOutput(1);
-      submit(greeter, "must-not-begin-auth");
+      submit(greeter, "carried-from-second-display");
       server.noRequest();
       server.reply(greeter, client, {{"type", "success"}});
-      server.noRequest();
-      focusOutput(0);
-      submit(greeter, "fresh-account-token");
       const auto create = server.request("create_session");
       require(create.at("username") == "dummy-user-01", "reselection before the cancel ack lost the account");
       server.prompt(greeter, client, "secret");
-      require(server.request("post_auth_message_response").at("response") == "fresh-account-token",
-          "the fresh credential did not reach the restarted conversation");
+      require(server.request("post_auth_message_response").at("response") == "carried-from-second-display",
+          "the submission from the second display did not reach the restarted conversation");
       finish(server, greeter, client);
       return;
     }
     // Stages that skipped the pre-drain submit arm their credential here;
     // deferred stages already hold it from before the stale reply. The other
-    // output cannot begin authentication while the owner owns the connection.
+    // output cannot begin auth; its submission joins the owner's attempt.
     if (stage == "prompt-waiting" || stage == "cancel-reselect" || stage == "error-cancel-pending") {
       focusOutput(0);
       submit(greeter, "queued-account-token");
       server.noRequest();
     }
     focusOutput(1);
-    submit(greeter, "must-not-cross-surface");
+    submit(greeter, "carried-from-second-display");
     server.noRequest();
     if (stage == "cancel-error") {
       server.reply(
@@ -376,8 +415,8 @@ allow_empty_password = true
     );
     server.prompt(greeter, client, "secret");
     require(
-        server.request("post_auth_message_response").at("response") == "queued-account-token",
-        "the submission queued during cancellation did not reach the new login"
+        server.request("post_auth_message_response").at("response") == "carried-from-second-display",
+        "the latest submission, queued on the second display, did not reach the new login"
     );
     finish(server, greeter, client);
   }
