@@ -56,6 +56,9 @@ public:
   void setOnUserSelectionRequested(std::function<bool()> callback);
   void setOnAuthBeginRequested(std::function<bool(GreeterSurface*)> callback);
   void setOnAuthEnded(std::function<void(GreeterSurface*)> callback);
+  // A password was submitted here while another display owns the attempt.
+  void setOnAuthInputForwarded(std::function<bool(GreeterSurface*)> callback);
+  void setOnAuthInteractivityChanged(std::function<void(GreeterSurface*)> callback);
   void setOnGreetdTransportError(std::function<void(const GreetdError&)> callback);
   void setKeyboardOwner(bool owner) noexcept;
 
@@ -68,8 +71,13 @@ public:
   // can no longer make progress.
   void setGreetdUnavailable(std::string_view reason);
   // Prevent this surface from starting a second conversation on the shared
-  // greetd connection while another output owns authentication.
-  void setSharedAuthBlocked(bool blocked);
+  // greetd connection while another output owns authentication. ownerBusy
+  // mirrors the owner's state, which this surface cannot observe.
+  void setSharedAuthBlocked(bool blocked, bool ownerBusy = false);
+  // Apply a password submitted on another display.
+  [[nodiscard]] bool acceptAuthInputFrom(const GreeterSurface& source);
+  // True while a request in flight disables password input.
+  [[nodiscard]] bool authInputBusy() const noexcept;
   // Cancel before changing the shared account selection. Keep ownership until
   // the cancel reply; refuse changes once the session handoff has started.
   [[nodiscard]] bool cancelAuthentication();
@@ -107,6 +115,7 @@ private:
   void syncScaledTypography();
   void layoutScene(std::uint32_t width, std::uint32_t height);
   void tryAuthenticate();
+  [[nodiscard]] bool submitPassword(const std::string& password);
   void handleGreetdResponse(const GreetdResponse& response);
   void handleAuthMessage(const GreetdAuthMessage& message);
   void postAuthResponse(const std::string& data);
@@ -277,6 +286,7 @@ private:
   bool m_authenticating = false;
   bool m_greetdUnavailable = false;
   bool m_sharedAuthBlocked = false;
+  bool m_ownerAuthBusy = false;
   bool m_authSessionStarted = false;
   bool m_authCancelRequested = false;
   bool m_secretPromptWaiting = false; // greetd wants secret input from the user
@@ -289,6 +299,8 @@ private:
   std::function<bool()> m_onUserSelectionRequested;
   std::function<bool(GreeterSurface*)> m_onAuthBeginRequested;
   std::function<void(GreeterSurface*)> m_onAuthEnded;
+  std::function<bool(GreeterSurface*)> m_onAuthInputForwarded;
+  std::function<void(GreeterSurface*)> m_onAuthInteractivityChanged;
   std::function<void(const GreetdError&)> m_onGreetdTransportError;
   TextureHandle m_brandLogoTexture{};
   TextureHandle m_headerAvatarTexture{};

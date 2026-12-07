@@ -142,7 +142,10 @@ bool Greeter::initialize(WaylandClient& client) {
 
   kLog.info("greeter initialized ({} view(s))", m_views.size());
 
-  if (!m_views.empty()) {
+  if (m_views.empty()) {
+    // No output yet: owe the auto-start until a surface exists.
+    m_autoStartPending = true;
+  } else {
     GreeterSurface* surface = m_activeSurface != nullptr ? m_activeSurface : m_views.front().surface.get();
     surface->startFingerprintAuth();
   }
@@ -322,9 +325,13 @@ void Greeter::syncOutputWindows() {
     });
     view.surface->setOnAuthBeginRequested([this](GreeterSurface* source) { return claimAuthSurface(source); });
     view.surface->setOnAuthEnded([this](GreeterSurface* source) { releaseAuthSurface(source); });
+    view.surface->setOnAuthInputForwarded([this](GreeterSurface* source) { return forwardAuthInput(source); });
+    view.surface->setOnAuthInteractivityChanged([this](GreeterSurface* source) { syncAuthInteractivityFrom(source); });
     view.surface->setOnGreetdTransportError([this](const GreetdError& error) { onGreetdTransportError(error); });
     view.surface->initialize(m_renderContext.get());
-    view.surface->setSharedAuthBlocked(m_authSurface != nullptr);
+    view.surface->setSharedAuthBlocked(
+        m_authSurface != nullptr, m_authSurface != nullptr && m_authSurface->authInputBusy()
+    );
     if (m_greetdUnavailable) {
       view.surface->setGreetdUnavailable("Login service is unavailable. Restart greetd.");
     }
@@ -408,9 +415,9 @@ void Greeter::syncOutputWindows() {
   }
   setActiveSurface(keyboardSurface);
 
-  // Late outputs: initialize's auto-start ran with no views. Retry once a
-  // password-step surface exists; the guards inside make this idempotent.
-  if (!m_initializing && m_activeSurface != nullptr) {
+  // Pay the auto-start an output-less initialize owed; never restart on an output change.
+  if (m_autoStartPending && !m_initializing && m_activeSurface != nullptr) {
+    m_autoStartPending = false;
     m_activeSurface->startFingerprintAuth();
   }
 
@@ -517,6 +524,23 @@ void Greeter::releaseAuthSurface(GreeterSurface* surface) {
   m_authSurface = nullptr;
   for (auto& view : m_views) {
     view.surface->setSharedAuthBlocked(false);
+  }
+}
+
+bool Greeter::forwardAuthInput(GreeterSurface* source) {
+  // Only the owner talks to greetd; a submission from any display joins it.
+  return m_authSurface != nullptr && m_authSurface != source && m_authSurface->acceptAuthInputFrom(*source);
+}
+
+void Greeter::syncAuthInteractivityFrom(GreeterSurface* owner) {
+  if (m_authSurface != owner) {
+    return;
+  }
+  const bool ownerBusy = owner->authInputBusy();
+  for (auto& view : m_views) {
+    if (view.surface.get() != owner) {
+      view.surface->setSharedAuthBlocked(true, ownerBusy);
+    }
   }
 }
 
