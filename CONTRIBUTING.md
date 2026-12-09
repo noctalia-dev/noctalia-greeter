@@ -93,8 +93,9 @@ Choose verification that exercises the behavior being changed:
 
 Run `meson test -C build greeter-frame-loop --print-errorlogs` for frame scheduling changes. It runs the real greeter
 window and EGL renderer under the bundled compositor's headless backend, checks callback registration before buffer
-swaps, and exercises animation, idle, redraw, layout, and restart behavior. It needs Mesa software rendering; no running
-Wayland session or greetd setup is required.
+swaps, and exercises animation, idle, redraw, layout, and restart behavior. It and the headless login tests need Mesa
+software rendering with Wayland EGL platform support; no running Wayland session or greetd setup is required. Meson
+skips these tests if the EGL driver does not advertise Wayland support (for example, Mesa built without Wayland).
 
 A compositor session can affect the user's display. Before testing an installed greetd setup or any command that may
 interrupt a live session, make the test environment explicit and keep a recovery terminal available. `just recover`

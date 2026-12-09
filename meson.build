@@ -540,6 +540,16 @@ time_locale_test = executable(
 
 test('time-locale', time_locale_test)
 
+wayland_egl_test_runner = executable(
+  'wayland-egl-test-runner',
+  sources: files('tests/wayland_egl_test_runner.cpp'),
+  dependencies: [egl_dep],
+  cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
+  build_by_default: false,
+)
+
+_wayland_egl_test_env = ['LIBGL_ALWAYS_SOFTWARE=1', 'EGL_PLATFORM=wayland']
+
 greeter_frame_loop_test = executable(
   'greeter-frame-loop-test',
   sources: files('tests/greeter_frame_loop_test.cpp'),
@@ -555,12 +565,14 @@ greeter_frame_loop_test = executable(
 
 test(
   'greeter-frame-loop',
-  find_program('sh'),
+  wayland_egl_test_runner,
   args: [
+    find_program('sh').full_path(),
     meson.project_source_root() / 'tests/greeter_frame_loop_test.sh',
     noctalia_greeter_compositor_executable,
     greeter_frame_loop_test,
   ],
+  env: _wayland_egl_test_env,
   timeout: 30,
 )
 
@@ -577,12 +589,14 @@ greeter_user_switch_test = executable(
 
 test(
   'greeter-user-switch',
-  find_program('sh'),
+  wayland_egl_test_runner,
   args: [
+    find_program('sh').full_path(),
     meson.project_source_root() / 'tests/greeter_user_switch_test.sh',
     noctalia_greeter_compositor_executable,
     greeter_user_switch_test,
   ],
+  env: _wayland_egl_test_env,
   timeout: 60,
 )
 
@@ -598,12 +612,14 @@ greeter_login_flow_test = executable(
 
 test(
   'greeter-login-flow',
-  find_program('python3'),
+  wayland_egl_test_runner,
   args: [
+    find_program('python3').full_path(),
     meson.project_source_root() / 'tests/greeter_login_flow_test.py',
     noctalia_greeter_compositor_executable,
     greeter_login_flow_test,
   ],
+  env: _wayland_egl_test_env,
   timeout: 60,
 )
 
