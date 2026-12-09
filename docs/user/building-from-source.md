@@ -11,6 +11,10 @@ a cloned Noctalia Greeter checkout.
 
 ## Build dependencies
 
+The greeter requires an EGL driver with Wayland platform support for its OpenGL
+ES renderer (for Mesa on Gentoo, enable the `wayland` USE flag). Software
+rendering without Wayland EGL support is not sufficient.
+
 ### Arch Linux
 
 ```sh
