@@ -1,6 +1,7 @@
 #include "greeter/greeter_surface.h"
 
 #include "accounts/accounts_icon.h"
+#include "accounts/userdb.h"
 #include "core/key_modifiers.h"
 #include "core/key_symbols.h"
 #include "core/log.h"
@@ -38,6 +39,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -1840,6 +1842,30 @@ void GreeterSurface::loadUsers() {
     kLog.info("AccountsService: {} cached user(s), {} after filters", cachedUsers.size(), m_users.size());
   }
 
+  const auto addPasswdUser = [&](const struct passwd& pw) {
+    if (pw.pw_name == nullptr || pw.pw_shell == nullptr) {
+      return false;
+    }
+
+    std::string user = pw.pw_name;
+    std::string shell = pw.pw_shell;
+    uid_t uid = pw.pw_uid;
+
+    if (uid < 1000 || kHiddenSystemUsers.contains(user)) {
+      return false;
+    }
+    if (shell.find("nologin") != std::string::npos || shell.find("false") != std::string::npos) {
+      return false;
+    }
+    if (!seen.insert(user).second) {
+      return false;
+    }
+    m_users.push_back(user);
+    m_userUids.push_back(uid);
+    m_userIconPaths.push_back(accounts::iconFileForUid(uid).value_or(""));
+    return true;
+  };
+
   int userEnumerationErrno = 0;
   ::setpwent();
   while (true) {
@@ -1849,32 +1875,29 @@ void GreeterSurface::loadUsers() {
       userEnumerationErrno = errno;
       break;
     }
-
-    if (pw->pw_name == nullptr || pw->pw_shell == nullptr) {
-      continue;
-    }
-
-    std::string user = pw->pw_name;
-    std::string shell = pw->pw_shell;
-    uid_t uid = pw->pw_uid;
-
-    if (uid < 1000 || kHiddenSystemUsers.contains(user)) {
-      continue;
-    }
-    if (shell.find("nologin") != std::string::npos || shell.find("false") != std::string::npos) {
-      continue;
-    }
-    if (!seen.insert(user).second) {
-      continue;
-    }
-    m_users.push_back(user);
-    m_userUids.push_back(uid);
-    m_userIconPaths.push_back(accounts::iconFileForUid(uid).value_or(""));
+    addPasswdUser(*pw);
   }
   ::endpwent();
 
   if (userEnumerationErrno != 0) {
     kLog.warn("failed to enumerate NSS users: {}", std::strerror(userEnumerationErrno));
+  }
+
+  // systemd-homed and other userdb services publish users that getpwent may
+  // not list (for example when the NSS module for them is not loadable in this
+  // process). Resolving them by name still goes through NSS, so the same
+  // filters apply.
+  std::size_t userdbUsers = 0;
+  for (const auto& name : accounts::listUserdbUserNames()) {
+    if (seen.contains(name)) {
+      continue;
+    }
+    if (const struct passwd* pw = ::getpwnam(name.c_str()); pw != nullptr && addPasswdUser(*pw)) {
+      ++userdbUsers;
+    }
+  }
+  if (userdbUsers > 0) {
+    kLog.info("systemd userdb: {} user(s) missing from NSS enumeration", userdbUsers);
   }
 
   if (m_users.empty()) {
