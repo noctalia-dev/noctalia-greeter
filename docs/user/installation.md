@@ -356,64 +356,73 @@ starts and lists the installed desktop sessions.
 
 ## GNU Guix declarative setup
 
-Noctalia greeter is available in the third-party [`midnight`](https://codeberg.org/stampede/midnight) guix channel. To use it, add the following channel to your channels list in `~/.config/guix/channels.scm`:
+Noctalia greeter is available in the main Guix repository. The package is under the module `(gnu packages display-managers)`, the greetd session is under `(gnu services base)`, and the service is under `(gnu services desktop)`. You can read the Guix reference manual for more information about the [service](https://guix.gnu.org/manual/devel/en/guix.html#index-noctalia_002dgreeter_002dservice_002dtype) and the [greetd session](https://guix.gnu.org/manual/devel/en/guix.html#index-greetd_002dnoctalia_002dgreeter_002dsession).
 
-```scheme
-(channel
-    (name 'midnight)
-    (url "https://codeberg.org/stampede/midnight.git")
-    (branch "main")
-    (introduction
-        (make-channel-introduction
-            "d97d1568954cfcbf543c9fcdfd5771e2b730ae19"
-            (openpgp-fingerprint
-                "640A 2C3C E948 22D3 394B 40C3 CAFA EECA 00FF 9B1E"))))
-```
+For Noctalia greeter to work correctly, you have to add the following services:
+1. `greetd-service-type` and configure it to use `greetd-noctalia-greeter-session`,
+2. `elogind-service-type`,
+3. `polkit-service-type`,
+4. `noctalia-greeter-service-type` (Note: this adds the `noctalia-greeter` package to the system profile automatically, so there is no need to add the greeter package manually).
 
-Then, add `(midnight services noctalia-greeter)` to your list of imported modules
-
-For Noctalia greeter to work correctly, you have to:
-1. Add and configure the `greetd-service-type` to use `greetd-noctalia-greeter-session`,
-2. Add `elogind-service-type`, and `polkit-service-type`,
-3. Add the `noctalia-greeter-service-type`, which sets up the state directory, manages `greeter.toml` config file, adds the Polkit actions, and automatically adds the `noctalia-greeter` package to the system profile,
-4. Finally, remove any service that would conflict with greetd, like `mingetty-service-type` which is provided by `%base-services`, or SDDM/GDM which are provided by `%desktop-services`
+Finally, remove any service that would conflict with greetd, like `mingetty-service-type` which is provided by `%base-services`, or SDDM/GDM which are provided by `%desktop-services`. Take care not to remove `login-service-type` as it is needed for Noctalia's lockscreen to work, and it does not conflict with greetd.
 
 An example `services` section of the system configuration would look something like this:
 
 ```scheme
 (services
-    (append
-        (modify-services %base-services
-            (delete mingetty-service-type))
-        
-        (list
-            (service polkit-service-type) ; omit if using %desktop-services
-            (service elogind-service-type) ; omit if using %desktop-services
-            
-            (service noctalia-greeter-service-type
-                (noctalia-greeter-configuration
-                    (cursor (noctalia-greeter-cursor-configuration
-                        (package bibata-cursor-theme)
-                        (theme "Bibata-Modern-Ice")
-                        (size 24)))
-                    (passwordless-sync-users '("username"))
-                    (config-file (list (local-file "./files/greeter.toml")))))
-            
-            (service greetd-service-type
-                (greetd-configuration
-                    (greeter-supplementary-groups '("video" "input"))
-                    (terminals
-                        (list
-                            (greetd-terminal-configuration
-                                (extra-shepherd-requirement '(elogind))
-                                (terminal-vt "1")
-                                (terminal-switch #t)
-                                (default-session-command (greetd-noctalia-greeter-session)))
-                            (greetd-terminal-configuration (terminal-vt "2"))
-                            (greetd-terminal-configuration (terminal-vt "3"))
-                            (greetd-terminal-configuration (terminal-vt "4"))
-                            (greetd-terminal-configuration (terminal-vt "5"))
-                            (greetd-terminal-configuration (terminal-vt "6")))))))))
+ (append
+  (modify-services %base-services
+    (delete mingetty-service-type))
+
+  (list
+   (service polkit-service-type) ; omit if using %desktop-services
+   (service elogind-service-type) ; omit if using %desktop-services
+
+   (service noctalia-greeter-service-type
+            (noctalia-greeter-configuration
+             (cursor (noctalia-greeter-cursor-configuration
+                      (package bibata-cursor-theme)
+                      (theme "Bibata-Modern-Ice")
+                      (size 24)))
+             (passwordless-sync-users '("username"))
+             (config-files (list (local-file "./files/greeter.toml")))))
+
+   (service greetd-service-type
+            (greetd-configuration
+             (greeter-supplementary-groups '("video" "input"))
+             (terminals
+              (list
+               (greetd-terminal-configuration
+                (extra-shepherd-requirement '(elogind))
+                (terminal-vt "1")
+                (terminal-switch #t)
+                (default-session-command (greetd-noctalia-greeter-session)))
+               (greetd-terminal-configuration (terminal-vt "2"))
+               (greetd-terminal-configuration (terminal-vt "3"))
+               (greetd-terminal-configuration (terminal-vt "4"))
+               (greetd-terminal-configuration (terminal-vt "5"))
+               (greetd-terminal-configuration (terminal-vt "6")))))))))
+```
+
+### Having compositors appear in the list of available sessions
+
+ In order for Umbriel, or other compositors, to appear in the list of available sessions for Noctalia Greeter, you need to either:
+1. Place the compositor package in your operating-system config. In which case the `.desktop` file will be available to the display manager immediately, with no further configuration required, or
+2. If you want to place the compositor package in your home-environment config instead, then you should set the `XDG_DATA_DIRS` environment variable to point at `/var/guix/profiles/per-user/<username>/guix-home/profile/share`, which is where the `wayland-sessions` directory that contains your compositor's `.desktop` file lives. Note that this variable overwrites the default directories the greeter looks at, so it will no longer find compositors in you system config, unless you also add `/run/current-system/profile/share`. The `default-session-command` section of the `greetd-service-type` as described above should look like this:
+
+``` scheme
+(default-session-command
+  (greetd-noctalia-greeter-session
+   (environment-variables
+    ;; ,(string-append ... ) is only used here because otherwise the line
+    ;; would be too long, but it's not really needed. You can just place
+    ;; the string as is, like: '("XDG_DATA_DIRS=/path/to/profile/share")
+    `(,(string-append
+        ;; XDG_DATA_DIRS= a list of colon (:) separated paths.
+        ;; Replace <username> with your username.
+        "XDG_DATA_DIRS=/var/guix/profiles/per-user"
+        "/<username>/guix-home/profile/share"
+        ":/run/current-system/profile/share")))))
 ```
 
 ## Build from source
