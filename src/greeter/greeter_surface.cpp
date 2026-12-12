@@ -756,6 +756,35 @@ void GreeterSurface::setWindow(GreeterWindow* window) { m_window = window; }
 
 void GreeterSurface::setGreetdClient(GreetdClient* client) { m_greetdClient = client; }
 
+void GreeterSurface::startFingerprintAuth() {
+  if (!m_autoStartPam
+      || !m_passwordVisible
+      || m_username.empty()
+      || m_greetdClient == nullptr
+      || m_greetdUnavailable
+      || m_sharedAuthBlocked
+      || m_authSessionStarted
+      || awaitingReply()) {
+    return;
+  }
+  if (m_onAuthBeginRequested && !m_onAuthBeginRequested(this)) {
+    return;
+  }
+  kLog.info("greetd: create_session for '{}' (fingerprint)", m_username);
+  if (!m_greetdClient->requestCreateSession(m_username)) {
+    reportGreetdTransportError(
+        m_greetdClient->lastError().value_or(GreetdError{GreetdErrorType::Error, "failed to send request"})
+    );
+    return;
+  }
+  m_authSessionStarted = true;
+  m_fingerprintAuth = true;
+  m_pendingReplies.push_back(AuthRequest::CreateSession);
+  updateStatus("Waiting for fingerprint reader...", false);
+  syncAuthInteractivity();
+  commitImmediateFrame(false);
+}
+
 void GreeterSurface::setUsername(const std::string& username) { m_username = username; }
 
 void GreeterSurface::setOnExitRequested(std::function<void()> callback) { m_onExitRequested = std::move(callback); }
@@ -776,6 +805,14 @@ void GreeterSurface::setOnAuthEnded(std::function<void(GreeterSurface*)> callbac
   m_onAuthEnded = std::move(callback);
 }
 
+void GreeterSurface::setOnAuthInputForwarded(std::function<bool(GreeterSurface*)> callback) {
+  m_onAuthInputForwarded = std::move(callback);
+}
+
+void GreeterSurface::setOnAuthInteractivityChanged(std::function<void(GreeterSurface*)> callback) {
+  m_onAuthInteractivityChanged = std::move(callback);
+}
+
 void GreeterSurface::setOnGreetdTransportError(std::function<void(const GreetdError&)> callback) {
   m_onGreetdTransportError = std::move(callback);
 }
@@ -783,6 +820,12 @@ void GreeterSurface::setOnGreetdTransportError(std::function<void(const GreetdEr
 void GreeterSurface::notifyStateChanged() {
   if (m_onStateChanged) {
     m_onStateChanged(this);
+  }
+}
+
+void GreeterSurface::mirrorAuthStatusFrom(const GreeterSurface& other) {
+  if (m_username == other.m_username && (m_status != other.m_status || m_statusIsError != other.m_statusIsError)) {
+    updateStatus(other.m_status, other.m_statusIsError);
   }
 }
 
@@ -1083,6 +1126,16 @@ void GreeterSurface::enterPasswordStep(std::size_t userIndex) {
   }
   refreshSelectionLabels();
   updateStatus(m_authCancelRequested || m_sharedAuthBlocked ? kAuthCancelStatus : "", false);
+  if (authSessionLive()) {
+    m_restartFingerprintAfterCancel = resetAuthSession();
+    // The scan restarts only after the stale reply and cancel ack drain, show the wait now.
+    if (m_restartFingerprintAfterCancel && m_autoStartPam) {
+      updateStatus("Waiting for fingerprint reader...", false);
+    }
+    syncAuthInteractivity();
+  } else {
+    startFingerprintAuth();
+  }
   notifyStateChanged();
   commitImmediateFrame(true);
 }
@@ -1439,27 +1492,86 @@ void GreeterSurface::layoutScene(std::uint32_t width, std::uint32_t height) {
 }
 
 void GreeterSurface::tryAuthenticate() {
-  // Ignore re-submits while a request is already in flight.
-  if (m_greetdClient == nullptr || m_greetdUnavailable || m_sharedAuthBlocked || awaitingReply()) {
+  if (m_greetdClient == nullptr || m_greetdUnavailable) {
     return;
+  }
+  if (m_sharedAuthBlocked) {
+    // Another output owns the attempt; hand the submission over.
+    if (m_onAuthInputForwarded && m_onAuthInputForwarded(this)) {
+      clearPasswordInput();
+      commitImmediateFrame(false);
+    }
+    return;
+  }
+  (void)submitPassword(m_password);
+}
+
+// Apply a submission typed here or handed over by another display. False when a
+// request is already in flight.
+bool GreeterSurface::submitPassword(const std::string& password) {
+  if (m_fingerprintAuth) {
+    if (m_secretPromptWaiting) {
+      if (password.empty() && !m_allowEmptyPassword) {
+        updateStatus("Enter a password", true);
+        commitImmediateFrame(false);
+        return true;
+      }
+      // PAM wants a credential; an empty submit is a real answer for passwordless/smartcard.
+      postAuthResponse(password);
+    } else if (password.empty()) {
+      // Still scanning: Enter with an empty field restarts the scan.
+      m_restartFingerprintAfterCancel = resetAuthSession();
+      // The scan restarts only after the stale reply and cancel ack drain, show the wait now.
+      if (m_restartFingerprintAfterCancel && m_autoStartPam) {
+        updateStatus("Waiting for fingerprint reader...", false);
+      }
+      syncAuthInteractivity();
+      commitImmediateFrame(false);
+    } else {
+      // Still scanning: arm the password for PAM's prompt once the scan ends.
+      m_pendingResponse = password;
+      m_hasPendingResponse = true;
+      m_fingerprintAuth = false;
+      clearPasswordInput();
+      syncAuthInteractivity();
+      commitImmediateFrame(false);
+    }
+    return true;
+  }
+
+  // greetd is lockstep: the next request goes out only after the cancel ack,
+  // so register the submit as intent instead of dropping it..
+  if (cancelRequested()) {
+    m_restartFingerprintAfterCancel = true;
+    if (!password.empty()) {
+      m_pendingResponse = password;
+      m_hasPendingResponse = true;
+    }
+    updateStatus("Canceling previous attempt...", false);
+    commitImmediateFrame(false);
+    return true;
+  }
+  // Ignore re-submits while a request is already in flight.
+  if (awaitingReply()) {
+    return false;
   }
   if (m_username.empty()) {
     updateStatus("Enter a username", true);
     commitImmediateFrame(false);
-    return;
+    return true;
   }
-  if (m_password.empty() && !m_allowEmptyPassword) {
+  if (password.empty() && !m_allowEmptyPassword) {
     updateStatus("Enter a password", true);
     commitImmediateFrame(false);
-    return;
+    return true;
   }
 
   if (!m_authSessionStarted) {
     if (m_onAuthBeginRequested && !m_onAuthBeginRequested(this)) {
-      return;
+      return true;
     }
     // Arm the typed input (possibly empty) to answer the first secret prompt.
-    m_pendingResponse = m_password;
+    m_pendingResponse = password;
     m_hasPendingResponse = true;
     m_authenticating = true;
     kLog.info("greetd: create_session for '{}'", m_username);
@@ -1467,15 +1579,28 @@ void GreeterSurface::tryAuthenticate() {
       reportGreetdTransportError(
           m_greetdClient->lastError().value_or(GreetdError{GreetdErrorType::Error, "failed to send request"})
       );
-      return;
+      return true;
     }
     m_authSessionStarted = true;
     m_pendingReplies.push_back(AuthRequest::CreateSession);
     syncAuthInteractivity();
     commitImmediateFrame(false);
   } else if (m_secretPromptWaiting) {
-    postAuthResponse(m_password);
+    postAuthResponse(password);
   }
+  return true;
+}
+
+bool GreeterSurface::acceptAuthInputFrom(const GreeterSurface& source) {
+  // Never answer this conversation with a credential typed for another account.
+  if (source.m_username != m_username || m_greetdClient == nullptr || m_greetdUnavailable) {
+    return false;
+  }
+  const bool accepted = submitPassword(source.m_password);
+  if (accepted) {
+    notifyStateChanged();
+  }
+  return accepted;
 }
 
 void GreeterSurface::onGreetdReadable() {
@@ -1503,10 +1628,20 @@ void GreeterSurface::handleGreetdResponse(const GreetdResponse& response) {
   const AuthRequest expected = m_pendingReplies.front();
   m_pendingReplies.pop_front();
 
+  // Conversation abandoned mid-reply: the client is idle, so the deferred
+  // cancel goes out now. This reply belongs to the previous account and must
+  // never supply a prompt or start a session for the new selection.
   if (m_authCancelRequested && expected != AuthRequest::Cancel) {
-    // This reply belongs to the previous account. It must never supply a
-    // prompt or start a session for the newly displayed selection.
+    kLog.debug("greetd: dropping stale reply, sending deferred cancel");
+    // Input armed while the cancel was pending must survive the cleanup of the
+    // previous attempt; it answers the restarted conversation's first prompt.
+    const std::string armedResponse = m_pendingResponse;
+    const bool hasArmedResponse = m_hasPendingResponse;
     (void)resetAuthSession();
+    if (hasArmedResponse && !m_greetdUnavailable) {
+      m_pendingResponse = armedResponse;
+      m_hasPendingResponse = true;
+    }
     syncAuthInteractivity();
     commitImmediateFrame(false);
     return;
@@ -1523,6 +1658,8 @@ void GreeterSurface::handleGreetdResponse(const GreetdResponse& response) {
 
   // Cancel ack drained the queue; re-enable input it had locked.
   if (expected == AuthRequest::Cancel) {
+    // Only a user cancel may restart the scan; failures clean up on their own.
+    const bool userInitiated = m_authCancelRequested;
     if (m_authCancelRequested) {
       if (response.type != GreetdResponseType::Success) {
         reportGreetdTransportError(
@@ -1538,6 +1675,19 @@ void GreeterSurface::handleGreetdResponse(const GreetdResponse& response) {
     }
     if (m_onAuthEnded) {
       m_onAuthEnded(this);
+    }
+    // The conversation ended, unlock navigation. A restarting scan re-locks it.
+    m_authenticating = false;
+    // Another display may have selected the account; a visible step also asks for the scan.
+    const bool restart = m_restartFingerprintAfterCancel
+        || (userInitiated && m_autoStartPam && m_passwordVisible && !m_username.empty());
+    if (restart && m_pendingReplies.empty()) {
+      m_restartFingerprintAfterCancel = false;
+      startFingerprintAuth();
+      // startFingerprintAuth no-op'd: send input armed during the cancel window.
+      if (!m_fingerprintAuth && m_hasPendingResponse) {
+        (void)submitPassword(m_pendingResponse);
+      }
     }
     syncAuthInteractivity();
     commitImmediateFrame(false);
@@ -1577,7 +1727,7 @@ void GreeterSurface::handleAuthMessage(const GreetdAuthMessage& message) {
     if (!message.message.empty()) {
       updateStatus(message.message, isError);
     }
-    if (isError) {
+    if (isError && !m_fingerprintAuth) { // Scan failures arrive as PAM errors while the user may be mid-password.
       clearPasswordInput();
     }
     // Ack without a credential to resume PAM; paint now so the message shows.
@@ -1621,26 +1771,37 @@ void GreeterSurface::postAuthResponse(const std::string& data) {
   }
   clearPasswordInput();
   m_secretPromptWaiting = false;
+  m_fingerprintAuth = false;
   m_pendingReplies.push_back(AuthRequest::PostAuthData);
   syncAuthInteractivity();
   commitImmediateFrame(false);
 }
 
+bool GreeterSurface::authInputBusy() const noexcept {
+  return awaitingReply() && !m_fingerprintAuth && !cancelRequested();
+}
+
 void GreeterSurface::syncAuthInteractivity() {
-  const bool busy = m_greetdUnavailable || m_sharedAuthBlocked || m_authCancelRequested || awaitingReply();
+  // A blocked surface mirrors the owner's input state.
+  const bool busy = m_greetdUnavailable || (m_sharedAuthBlocked ? m_ownerAuthBusy : authInputBusy());
   if (m_passwordField != nullptr) {
     m_passwordField->setEnabled(!busy);
   }
   if (m_loginButton != nullptr) {
     m_loginButton->setEnabled(!busy);
   }
+  if (!m_sharedAuthBlocked && m_onAuthInteractivityChanged) {
+    m_onAuthInteractivityChanged(this);
+  }
 }
 
-void GreeterSurface::setSharedAuthBlocked(const bool blocked) {
-  if (m_sharedAuthBlocked == blocked) {
+void GreeterSurface::setSharedAuthBlocked(const bool blocked, const bool ownerBusy) {
+  const bool ownerInputBusy = blocked && ownerBusy;
+  if (m_sharedAuthBlocked == blocked && m_ownerAuthBusy == ownerInputBusy) {
     return;
   }
   m_sharedAuthBlocked = blocked;
+  m_ownerAuthBusy = ownerInputBusy;
   syncAuthInteractivity();
   commitImmediateFrame(false);
 }
@@ -1648,6 +1809,8 @@ void GreeterSurface::setSharedAuthBlocked(const bool blocked) {
 void GreeterSurface::setGreetdUnavailable(const std::string_view reason) {
   m_greetdUnavailable = true;
   m_authCancelRequested = false;
+  m_fingerprintAuth = false;
+  m_restartFingerprintAfterCancel = false;
   m_authenticating = false;
   m_authSessionStarted = false;
   m_secretPromptWaiting = false;
@@ -1662,6 +1825,8 @@ void GreeterSurface::setGreetdUnavailable(const std::string_view reason) {
 
 void GreeterSurface::beginSessionStart() {
   kLog.info("authentication successful");
+  m_fingerprintAuth = false;
+  syncAuthInteractivity();
 
   savePreferences();
 
@@ -1745,7 +1910,22 @@ bool GreeterSurface::cancelAuthentication() {
 }
 
 bool GreeterSurface::resetAuthSession() {
+  m_fingerprintAuth = false;
+  m_secretPromptWaiting = false;
+  m_hasPendingResponse = false;
+  m_pendingResponse.clear();
   if (m_greetdClient != nullptr && m_authSessionStarted) {
+    // Terminal handoff: start_session is in flight and the greeter is about to
+    // exit, so there is nothing to cancel and callers must not restart.
+    if (!m_pendingReplies.empty() && m_pendingReplies.front() == AuthRequest::StartSession) {
+      return false;
+    }
+    // A reply is still outstanding: greetd cannot accept a cancel yet. Record
+    // the intent; the next drained reply is answered with the cancel instead.
+    if (m_greetdClient->requestInFlight()) {
+      m_authCancelRequested = true;
+      return true;
+    }
     if (!m_greetdClient->requestCancelSession()) {
       m_authSessionStarted = false;
       reportGreetdTransportError(
@@ -1759,7 +1939,10 @@ bool GreeterSurface::resetAuthSession() {
     return true;
   }
   m_authSessionStarted = false;
-  if (m_onAuthEnded) {
+  // Release ownership only once the conversation has fully drained: while a
+  // cancel ack is still outstanding the shared client must keep routing replies
+  // here, and another surface must not begin authentication mid-handshake.
+  if (m_pendingReplies.empty() && m_onAuthEnded) {
     m_onAuthEnded(this);
   }
   return true;
@@ -1774,6 +1957,9 @@ void GreeterSurface::clearPasswordInput() {
 
 void GreeterSurface::onAuthError(const GreetdError& error) {
   m_authenticating = false;
+  m_fingerprintAuth = false;
+  m_restartFingerprintAfterCancel = false;
+  m_authCancelRequested = false;
   m_secretPromptWaiting = false;
   m_hasPendingResponse = false;
   m_pendingResponse.clear();
@@ -2168,6 +2354,7 @@ void GreeterSurface::syncWallpaperTexture() {
 void GreeterSurface::loadPreferences() {
   const auto prefs = greeter::loadGreeterPreferences();
   m_allowEmptyPassword = prefs.allowEmptyPassword;
+  m_autoStartPam = prefs.autoStartPam;
   const auto initialSession = greeter::resolveInitialSessionName(prefs);
 
   if (initialSession.has_value()) {
@@ -2367,6 +2554,11 @@ void GreeterSurface::runBackAction() {
   m_passwordField->setValue("");
   m_password.clear();
   updateStatus(m_authCancelRequested || m_sharedAuthBlocked ? kAuthCancelStatus : "", false);
+  if (authSessionLive()) {
+    m_restartFingerprintAfterCancel = false;
+    (void)resetAuthSession();
+    syncAuthInteractivity();
+  }
   if (m_userSelectArea != nullptr) {
     m_inputDispatcher.setFocus(m_userSelectArea);
   }

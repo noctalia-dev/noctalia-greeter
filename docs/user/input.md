@@ -24,6 +24,9 @@ that control is removed or its menu is closed.
 
 The greeter works without a mouse.
 
+Fingerprint prompts appear on each greeter display. If a scan fails while you
+are typing a password, you can finish typing and press Enter.
+
 | Key | Action |
 |-----|--------|
 | `Tab` / `Shift+Tab` | Move focus |
@@ -40,10 +43,12 @@ The greeter works without a mouse.
 
 Returning to the user list with Back or `Esc` cancels the active login,
 including an attempt started on another monitor. Choosing another account
-clears entered passwords across all monitors. Password entry stays disabled
-until the previous attempt has been cancelled; a busy PAM device may take time to return its
-pending reply. Once the desktop session handoff has started, account changes
-are blocked until it finishes.
+clears entered passwords across all monitors. Password entry stays usable
+while the previous attempt is cancelled: submissions are queued and applied
+once greetd confirms the cancellation. You can type and submit the password
+on any display, even one that did not start the attempt. A busy PAM device
+may take time to return its pending reply. Once the desktop session handoff
+has started, account changes are blocked until it finishes.
 
 Long session and color scheme menus stay within the screen and show a scrollbar
 when their entries do not fit. Scroll with the mouse wheel over the menu, drag
