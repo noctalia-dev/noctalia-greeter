@@ -161,6 +161,7 @@ _greeter_sources = files(
   'src/theme/builtin_palettes.cpp',
   'src/ui/style.cpp',
   'src/accounts/accounts_icon.cpp',
+  'src/accounts/userdb.cpp',
   'src/greetd/greetd_client.cpp',
   'src/greeter/appearance_sync.cpp',
   'src/greeter/appearance_config.cpp',
@@ -355,6 +356,20 @@ greetd_client_response_test = executable(
 )
 
 test('greetd-client-response', greetd_client_response_test)
+
+userdb_test = executable(
+  'userdb-test',
+  sources: files(
+    'tests/userdb_test.cpp',
+    'src/accounts/userdb.cpp',
+  ),
+  dependencies: [nlohmann_dep, dependency('threads')],
+  include_directories: include_directories('src'),
+  cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
+  build_by_default: false,
+)
+
+test('userdb', userdb_test)
 
 passwordless_sync_policy_xml_test = executable(
   'passwordless-sync-policy-xml-test',

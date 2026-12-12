@@ -295,6 +295,12 @@ and password authentication parallel. Keep `[auth].request_timeout` longer
 than the configured `pam_fprintd` timeout, or set it to `0`, so the greeter's
 watchdog does not expire before PAM reaches the password fallback.
 
+### A user is missing from the list
+
+The list combines the users cached by AccountsService, the users returned by NSS enumeration (`getent passwd`), and the regular users published by systemd userdb services under `/run/systemd/userdb`, such as systemd-homed. Users with a UID below 1000 or a `nologin` or `false` shell are hidden.
+
+Check that `getent passwd NAME` shows the account. For a systemd-homed account, also check `userdbctl user NAME`. Accounts that only some NSS sources know, such as LDAP or FreeIPA users, appear once AccountsService has cached them. To open a specific account regardless of the list, set `[user].default` or pass `--user`; see [Default user](configuration.md#default-user).
+
 ### Wrong session is selected on startup
 
 Use the desktop entry's **`Name=`** value from `noctalia-greeter sessions`, or its `.desktop` filename without the extension. A `Name=` match wins if both apply. Command-line `--session` takes precedence over `[session].default`, which takes precedence over the last-used `[session].last` value in `sync.toml`.
