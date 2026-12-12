@@ -409,6 +409,24 @@ legacy_staging_compatibility_test = executable(
 
 test('legacy-staging-compatibility', legacy_staging_compatibility_test)
 
+wallpaper_fallback_test = executable(
+  'wallpaper-fallback-test',
+  sources: _apply_appearance_support_sources + files(
+    'src/greeter/appearance_config.cpp',
+    'src/render/core/color.cpp',
+    'tests/wallpaper_fallback_test.cpp',
+  ),
+  dependencies: [nlohmann_dep, tomlplusplus_dep],
+  include_directories: _greeter_tools_inc,
+  cpp_args: [
+    '-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow',
+    '-DNOCTALIA_GREETER_TESTING',
+  ],
+  build_by_default: false,
+)
+
+test('wallpaper-fallback', wallpaper_fallback_test)
+
 jxl_decoder_test = executable(
   'jxl-decoder-test',
   sources: files(

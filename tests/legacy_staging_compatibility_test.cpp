@@ -390,7 +390,8 @@ blur = 1.5
       );
       const auto outOfRange = appearance.has_value() ? appearance->wallpaperForOutput("DP-2") : std::nullopt;
       expect(
-          "out-of-range wallpaper blur is ignored", outOfRange.has_value() && outOfRange->blur == 0.0f, true, {}, passed
+          "out-of-range wallpaper blur inherits global", outOfRange.has_value() && outOfRange->blur == 0.75f, true, {},
+          passed
       );
     }
 

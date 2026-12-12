@@ -112,8 +112,19 @@ namespace {
       result.wallpaper = wallpaper;
     }
     for (const auto& [connector, wallpaper] : appearance.wallpapers) {
+      greeter::config::GreeterTomlWallpaper effective = wallpaper;
+      if (appearance.wallpaper.has_value()) {
+        effective = mergeTomlWallpaper(*appearance.wallpaper, wallpaper);
+        // A color: path names its own fill color, so it must not inherit the global one.
+        Color pathColor;
+        if (!wallpaper.fillColor.has_value()
+            && wallpaper.path.has_value()
+            && parseColorWallpaperPath(*wallpaper.path, pathColor)) {
+          effective.fillColor.reset();
+        }
+      }
       GreeterOutputWallpaper outputWallpaper;
-      applyTomlWallpaper(wallpaper, outputWallpaper);
+      applyTomlWallpaper(effective, outputWallpaper);
       result.wallpapersByOutput.emplace(connector, std::move(outputWallpaper));
     }
     return result;
