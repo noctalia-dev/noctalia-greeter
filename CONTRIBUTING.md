@@ -32,7 +32,8 @@ just lint
 `just format-check` checks them without modifying the working tree. `just lint` runs cppcheck over `src/`.
 
 The debug and AddressSanitizer recipes use `-Og` so toolchains that enable `_FORTIFY_SOURCE` can keep their checks
-active. For the same setting in a manual Meson debug build, pass `-Doptimization=g` to `meson setup`.
+active. For the same setting in a manual Meson debug build, pass `-Doptimization=g` to `meson setup`. Every `just`
+build treats compiler warnings as errors (`-Dwerror=true`); plain Meson builds, as packagers run them, do not.
 
 Useful build variants and run targets:
 

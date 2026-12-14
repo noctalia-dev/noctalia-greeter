@@ -4,6 +4,8 @@ project('noctalia-greeter', ['c', 'cpp'],
     'cpp_std=c++20',
     'cpp_extensions=false',
     'warning_level=0',
+    # Packagers build without -Werror so a new compiler warning cannot break them; just recipes turn it on.
+    'werror=false',
     'b_ndebug=if-release',
     'c_args=-Wno-error=switch',
   ],
