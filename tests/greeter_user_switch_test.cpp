@@ -227,7 +227,9 @@ allow_empty_password = true
     return stage == "scan-retry"
         || stage == "mirror-prompt"
         || stage == "cross-surface-input"
-        || stage == "cross-surface-restart";
+        || stage == "cross-surface-restart"
+        || stage == "cross-surface-restart-idle"
+        || stage == "esc-second-display-auto";
   }
 
   void testSwitch(std::string_view stage) {
@@ -299,6 +301,82 @@ allow_empty_password = true
       server.prompt(greeter, client, "secret");
       require(server.request("post_auth_message_response").at("response") == "queued-on-second-display",
          "the password queued during cancellation did not reach the restarted attempt");
+      finish(server, greeter, client);
+      return;
+    }
+    if (stage == "cross-surface-restart-idle") {
+      // Selecting an account on the second display restarts the scan with no typed input.
+      server.request("create_session");
+      selectUser(greeter, 1, "dummy-user-01");
+      server.noRequest(); // the cancel still waits for the stale reply
+      server.prompt(greeter, client, "info");
+      server.request("cancel_session");
+      server.reply(greeter, client, {{"type", "success"}});
+      const auto create = server.request("create_session");
+      require(create.at("username") == "dummy-user-01", "the idle restart used the previous account");
+      server.prompt(greeter, client, "info");
+      server.request("post_auth_message_response");
+      finish(server, greeter, client);
+      return;
+    }
+    if (stage == "esc-second-display" || stage == "esc-second-display-auto") {
+      // Esc on the non-owning display abandons the queued submission; a later
+      // selection starts a fresh login instead of replaying it.
+      const bool autoStart = stage == "esc-second-display-auto";
+      if (autoStart) {
+        server.request("create_session");
+      } else {
+        submit(greeter, "old-account-token");
+        require(server.request("create_session").at("username") == "user-switch-test", "wrong initial account");
+      }
+      server.prompt(greeter, client, "info");
+      server.request("post_auth_message_response");
+      selectUser(greeter, 1, "dummy-user-01");
+      submit(greeter, "queued-on-second-display");
+      server.noRequest();
+      key(greeter, XKB_KEY_Escape);
+      server.prompt(greeter, client, "info");
+      server.request("cancel_session");
+      server.reply(greeter, client, {{"type", "success"}});
+      server.noRequest();
+      selectUser(greeter, 1, "dummy-user-01");
+      if (autoStart) {
+        require(server.request("create_session").at("username") == "dummy-user-01", "reselection did not start login");
+        server.prompt(greeter, client, "secret");
+        submit(greeter, "recovered-token");
+      } else {
+        submit(greeter, "recovered-token");
+        require(
+            server.request("create_session").at("username") == "dummy-user-01", "login after backing out did not start"
+        );
+        server.prompt(greeter, client, "secret");
+      }
+      require(
+          server.request("post_auth_message_response").at("response") == "recovered-token",
+          "login after backing out used the wrong credential"
+      );
+      finish(server, greeter, client);
+      return;
+    }
+    if (stage == "empty-submit-cancel") {
+      // An empty submission queued during cancellation reaches the restarted PAM.
+      submit(greeter, "old-account-token");
+      require(server.request("create_session").at("username") == "user-switch-test", "wrong initial account");
+      server.prompt(greeter, client, "secret");
+      require(
+          server.request("post_auth_message_response").at("response") == "old-account-token",
+          "wrong initial credential"
+      );
+      selectUser(greeter, 1, "dummy-user-01");
+      submit(greeter);
+      server.noRequest();
+      server.prompt(greeter, client, "info");
+      server.request("cancel_session");
+      server.reply(greeter, client, {{"type", "success"}});
+      const auto create = server.request("create_session");
+      require(create.at("username") == "dummy-user-01", "the empty submission restarted the wrong account");
+      server.prompt(greeter, client, "secret");
+      require(server.request("post_auth_message_response").at("response") == "", "the empty submission was dropped");
       finish(server, greeter, client);
       return;
     }

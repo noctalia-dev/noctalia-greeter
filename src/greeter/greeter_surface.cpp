@@ -1543,7 +1543,7 @@ bool GreeterSurface::submitPassword(const std::string& password) {
   // so register the submit as intent instead of dropping it..
   if (cancelRequested()) {
     m_restartFingerprintAfterCancel = true;
-    if (!password.empty()) {
+    if (!password.empty() || m_allowEmptyPassword) {
       m_pendingResponse = password;
       m_hasPendingResponse = true;
     }
@@ -1892,11 +1892,15 @@ bool GreeterSurface::cancelAuthentication() {
     return false;
   }
   if (m_authCancelRequested || (!m_authSessionStarted && !awaitingReply())) {
+    m_restartFingerprintAfterCancel = false;
+    m_hasPendingResponse = false;
+    m_pendingResponse.clear();
     return true;
   }
   m_authCancelRequested = true;
   m_authenticating = false;
   m_secretPromptWaiting = false;
+  m_restartFingerprintAfterCancel = false;
   m_hasPendingResponse = false;
   m_pendingResponse.clear();
   clearPasswordInput();

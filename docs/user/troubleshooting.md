@@ -307,8 +307,10 @@ press Enter when PAM asks.
 Cancelling a running attempt (Back, Esc, or switching users) while the reader
 is active can leave the reader busy until the PAM scan timeout, because greetd
 keeps the PAM worker alive until the module returns. The password step stays
-usable during that wait: submissions are queued and applied once the next
+usable during that wait: submissions, including an empty one when
+`[auth].allow_empty_password = true`, are queued and applied once the next
 attempt can start, and the status line shows what the greeter is waiting for.
+Back or Esc discards a queued submission instead of carrying it over.
 
 ### Wrong session is selected on startup
 
