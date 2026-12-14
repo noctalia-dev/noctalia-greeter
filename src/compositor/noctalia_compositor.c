@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include "compositor/drm_device_filter.h"
 #include "compositor/output_layout_move.h"
 #include "compositor/output_render.h"
 #include "compositor/pointer_config.h"
@@ -2670,17 +2671,17 @@ static bool drm_card_has_connected_output(const char* card) {
   return connected;
 }
 
-static bool session_has_device(struct wlr_session* session, unsigned int major_num, unsigned int minor_num) {
+static bool session_has_device(struct wlr_session* session, dev_t dev) {
   struct wlr_device* device;
   wl_list_for_each(device, &session->devices, link) {
-    if (major(device->dev) == major_num && minor(device->dev) == minor_num) {
+    if (device->dev == dev) {
       return true;
     }
   }
   return false;
 }
 
-static int count_missing_display_gpus(struct wlr_session* session) {
+static int count_missing_display_gpus(struct wlr_session* session, const char* wlr_drm_devices) {
   DIR* dir = opendir("/sys/class/drm");
   if (dir == NULL) {
     return 0;
@@ -2688,11 +2689,14 @@ static int count_missing_display_gpus(struct wlr_session* session) {
   int missing = 0;
   const struct dirent* entry;
   while ((entry = readdir(dir)) != NULL) {
-    if (!is_drm_card_name(entry->d_name) || !drm_card_has_connected_output(entry->d_name)) {
+    if (!is_drm_card_name(entry->d_name)) {
       continue;
     }
     char path[PATH_MAX];
-    snprintf(path, sizeof(path), "/sys/class/drm/%s/dev", entry->d_name);
+    int len = snprintf(path, sizeof(path), "/sys/class/drm/%s/dev", entry->d_name);
+    if (len < 0 || (size_t)len >= sizeof(path)) {
+      continue;
+    }
     FILE* file = fopen(path, "r");
     if (file == NULL) {
       continue;
@@ -2701,10 +2705,18 @@ static int count_missing_display_gpus(struct wlr_session* session) {
     unsigned int minor_num = 0;
     bool parsed = fscanf(file, "%u:%u", &major_num, &minor_num) == 2;
     fclose(file);
-    if (parsed && !session_has_device(session, major_num, minor_num)) {
-      compositor_log_stderr(LOG_WARNING, "display GPU %s is not open yet\n", entry->d_name);
-      missing++;
+    if (!parsed) {
+      continue;
     }
+    dev_t card_dev = makedev(major_num, minor_num);
+    if (session_has_device(session, card_dev) || !drm_devices_allows(wlr_drm_devices, card_dev)) {
+      continue;
+    }
+    if (!drm_card_has_connected_output(entry->d_name)) {
+      continue;
+    }
+    compositor_log_stderr(LOG_WARNING, "display GPU %s is not open yet\n", entry->d_name);
+    missing++;
   }
   closedir(dir);
   return missing;
@@ -2712,12 +2724,13 @@ static int count_missing_display_gpus(struct wlr_session* session) {
 
 // wlroots skips GPUs it cannot open, e.g. one still held by another DRM master at boot
 static struct wlr_backend* create_backend_with_display_gpus(struct wl_event_loop* loop, struct wlr_session** session) {
+  const char* wlr_drm_devices = getenv("WLR_DRM_DEVICES");
   for (int attempt = 1;; ++attempt) {
     struct wlr_backend* backend = wlr_backend_autocreate(loop, session);
     if (attempt >= DISPLAY_GPU_WAIT_ATTEMPTS) {
       return backend;
     }
-    if (backend != NULL && (*session == NULL || count_missing_display_gpus(*session) == 0)) {
+    if (backend != NULL && (*session == NULL || count_missing_display_gpus(*session, wlr_drm_devices) == 0)) {
       return backend;
     }
     compositor_log_stderr(LOG_WARNING, "display GPU unavailable, retry %d of %d\n", attempt, DISPLAY_GPU_WAIT_ATTEMPTS);

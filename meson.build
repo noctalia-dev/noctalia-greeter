@@ -299,6 +299,7 @@ install_data(
 
 noctalia_greeter_compositor_executable = executable('noctalia-greeter-compositor',
   sources: files(
+    'src/compositor/drm_device_filter.c',
     'src/compositor/noctalia_compositor.c',
     'src/compositor/output_layout_move.c',
     'src/compositor/output_render.c',
@@ -486,6 +487,19 @@ output_render_test = executable(
 )
 
 test('output-render', output_render_test)
+
+drm_device_filter_test = executable(
+  'drm-device-filter-test',
+  sources: files(
+    'tests/drm_device_filter_test.c',
+    'src/compositor/drm_device_filter.c',
+  ),
+  include_directories: include_directories('src'),
+  c_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion'],
+  build_by_default: false,
+)
+
+test('drm-device-filter', drm_device_filter_test)
 
 output_identity_test = executable(
   'output-identity-test',
