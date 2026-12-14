@@ -66,12 +66,15 @@ backend output change. Check the display's power, cable, dock, and adapter if
 it never acquires a mode. An explicit output pin still limits the greeter to
 the selected display; remove the pin to allow another connected display.
 
-If the compositor logs `display GPU unavailable, retry`, another process held
-DRM master on a GPU with a connected display when the greeter started (or
-`WLR_DRM_DEVICES` contained no usable device). The compositor retries for about
-10 seconds, then starts on the GPUs it could open. When `WLR_DRM_DEVICES` is
-set, only existing device paths listed in that variable are checked. To find
-the holder, run `sudo fuser -v /dev/dri/card*` from another VT.
+If the compositor logs `display GPU unavailable, retry`, another process may
+hold DRM master on a GPU with a connected display, or `WLR_DRM_DEVICES` may
+list no usable devices. To find the holder, run `sudo fuser -v /dev/dri/card*`
+from another VT.
+
+The compositor retries for about 10 seconds. When `WLR_DRM_DEVICES` is set,
+it checks only existing device paths in the list. If it still cannot open
+any listed GPU after the retries, it logs `failed to create wlroots backend`
+and exits. Otherwise, it starts with the GPUs it could open.
 
 ### Intel eDP stays black until a VT switch
 
