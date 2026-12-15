@@ -48,9 +48,13 @@ passwords across all monitors. Password entry stays usable while the previous
 attempt is cancelled: submissions are queued and applied once greetd confirms
 the cancellation, including an empty one when
 `[auth].allow_empty_password = true`. You can type and submit the password on
-any display, even one that did not start the attempt. A busy PAM device may
-take time to return its pending reply. Once the desktop session handoff has
-started, account changes are blocked until it finishes.
+any display, even one that did not start the attempt. A password submitted
+while a scan is running is queued too; if no cancellation is pending the
+field waits for the reader, and Enter with an empty field restarts the scan.
+During a cancellation the field stays usable, and an empty Enter is queued
+like any other submission when `[auth].allow_empty_password = true`. A busy
+PAM device may take time to return its pending reply. Once the desktop
+session handoff has started, account changes are blocked until it finishes.
 
 Long session and color scheme menus stay within the screen and show a scrollbar
 when their entries do not fit. Scroll with the mouse wheel over the menu, drag

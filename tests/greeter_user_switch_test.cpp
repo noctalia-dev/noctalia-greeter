@@ -229,6 +229,7 @@ allow_empty_password = true
         || stage == "cross-surface-input"
         || stage == "cross-surface-restart"
         || stage == "cross-surface-restart-idle"
+        || stage == "cross-surface-restart-empty"
         || stage == "esc-second-display-auto";
   }
 
@@ -301,6 +302,23 @@ allow_empty_password = true
       server.prompt(greeter, client, "secret");
       require(server.request("post_auth_message_response").at("response") == "queued-on-second-display",
          "the password queued during cancellation did not reach the restarted attempt");
+      finish(server, greeter, client);
+      return;
+    }
+    if (stage == "cross-surface-restart-empty") {
+      // An empty submit on the second display during cancellation reaches the restarted PAM.
+      server.request("create_session");
+      selectUser(greeter, 1, "dummy-user-01");
+      submit(greeter);
+      server.noRequest();
+      server.prompt(greeter, client, "info");
+      server.request("cancel_session");
+      server.reply(greeter, client, {{"type", "success"}});
+      const auto create = server.request("create_session");
+      require(create.at("username") == "dummy-user-01", "the restarted scan used the previous account");
+      server.prompt(greeter, client, "secret");
+      require(server.request("post_auth_message_response").at("response") == "",
+          "the empty submission queued during cancellation did not reach the restarted attempt");
       finish(server, greeter, client);
       return;
     }

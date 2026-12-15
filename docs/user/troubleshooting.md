@@ -261,6 +261,7 @@ account's authentication before accepting another password. If PAM is still
 waiting on a device, cancellation waits for its pending reply. The new account
 can be selected during this wait, but password entry stays usable: submissions
 from any monitor are queued and applied once greetd confirms cancellation.
+The status line explains the wait, so the screen does not look frozen.
 Passwords and replies from the previous account are discarded.
 
 If cancellation fails or greetd stops responding, the greeter disables login
@@ -306,11 +307,13 @@ press Enter when PAM asks.
 
 Cancelling a running attempt (Back, Esc, or switching users) while the reader
 is active can leave the reader busy until the PAM scan timeout, because greetd
-keeps the PAM worker alive until the module returns. The password step stays
-usable during that wait: submissions, including an empty one when
-`[auth].allow_empty_password = true`, are queued and applied once the next
-attempt can start, and the status line shows what the greeter is waiting for.
-Back or Esc discards a queued submission instead of carrying it over.
+keeps the PAM worker alive until the module returns. That timeout bounds how
+long Back, Esc, or a user switch can appear to take before the next login
+starts. The password step stays usable during that wait: submissions,
+including an empty one when `[auth].allow_empty_password = true`, are queued
+and applied once the next attempt can start, and the status line shows what
+the greeter is waiting for. Back or Esc discards a queued submission instead
+of carrying it over.
 
 ### Wrong session is selected on startup
 

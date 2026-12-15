@@ -1892,6 +1892,7 @@ bool GreeterSurface::cancelAuthentication() {
     return false;
   }
   if (m_authCancelRequested || (!m_authSessionStarted && !awaitingReply())) {
+    m_fingerprintAuth = false;
     m_restartFingerprintAfterCancel = false;
     m_hasPendingResponse = false;
     m_pendingResponse.clear();
@@ -1899,6 +1900,7 @@ bool GreeterSurface::cancelAuthentication() {
   }
   m_authCancelRequested = true;
   m_authenticating = false;
+  m_fingerprintAuth = false;
   m_secretPromptWaiting = false;
   m_restartFingerprintAfterCancel = false;
   m_hasPendingResponse = false;
