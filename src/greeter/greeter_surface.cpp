@@ -1671,7 +1671,6 @@ void GreeterSurface::handleGreetdResponse(const GreetdResponse& response) {
       }
       m_authCancelRequested = false;
       updateStatus("", false);
-      notifyStateChanged();
     }
     if (m_onAuthEnded) {
       m_onAuthEnded(this);

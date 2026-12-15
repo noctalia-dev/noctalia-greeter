@@ -225,6 +225,7 @@ allow_empty_password = true
   // Stages that exercise auto_start_pam need the password step's PAM started unasked.
   [[nodiscard]] bool autoStartStage(std::string_view stage) {
     return stage == "scan-retry"
+        || stage == "cancel-ack-keeps-picker"
         || stage == "mirror-prompt"
         || stage == "cross-surface-input"
         || stage == "cross-surface-restart"
@@ -256,6 +257,30 @@ allow_empty_password = true
       submit(greeter, "-second");
       require(server.request("post_auth_message_response").at("response") == "first-second",
           "fingerprint retry erased the unfinished password");
+      finish(server, greeter, client);
+      return;
+    }
+    if (stage == "cancel-ack-keeps-picker") {
+      // Keep the second display's picker open while the cancel acknowledgement drains.
+      server.request("create_session");
+      focusOutput(1);
+      key(greeter, XKB_KEY_Escape);
+      key(greeter, XKB_KEY_Down);
+      type(greeter, "dummy-user-02");
+      require(!windows[0]->greeterSurface().statusText().empty(), "1st display did not show cancellation");
+      require(!windows[1]->greeterSurface().statusText().empty(), "2nd display did not show cancellation");
+      server.prompt(greeter, client, "info");
+      server.request("cancel_session");
+      server.reply(greeter, client, {{"type", "success"}});
+      require(windows[0]->greeterSurface().statusText().empty(), "1st display kept cancel status");
+      require(windows[1]->greeterSurface().statusText().empty(), "2nd display kept cancel status");
+      key(greeter, XKB_KEY_Return);
+      require(server.request("create_session").at("username") == "dummy-user-02",
+          "cancel acknowledgement closed the 2nd display's user picker");
+      server.prompt(greeter, client, "secret");
+      submit(greeter, "new-account-token");
+      require(server.request("post_auth_message_response").at("response") == "new-account-token",
+          "searched account did not reach the restarted login");
       finish(server, greeter, client);
       return;
     }
