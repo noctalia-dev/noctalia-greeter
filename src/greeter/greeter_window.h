@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <functional>
 
-class GlSharedContext;
 class GreeterSurface;
 class RenderContext;
 class WaylandClient;
@@ -22,7 +21,7 @@ struct xdg_toplevel;
 // Surface::render().
 class GreeterWindow {
 public:
-  GreeterWindow(WaylandClient& client, GlSharedContext& gl, RenderContext& renderContext, GreeterSurface& surface);
+  GreeterWindow(WaylandClient& client, RenderContext& renderContext, GreeterSurface& surface);
   ~GreeterWindow();
 
   GreeterWindow(const GreeterWindow&) = delete;
@@ -44,6 +43,7 @@ public:
   [[nodiscard]] std::uint32_t height() const noexcept { return m_height; }
   [[nodiscard]] wl_surface* wlSurface() const noexcept { return m_wlSurface; }
   [[nodiscard]] RenderTarget& renderTarget() noexcept { return m_renderTarget; }
+  [[nodiscard]] const GreeterSurface& greeterSurface() const noexcept { return m_greeterSurface; }
 
   static void handleXdgSurfaceConfigure(void* data, xdg_surface* surface, std::uint32_t serial);
   static void handleToplevelConfigure(
@@ -67,7 +67,6 @@ private:
   void requestNextFrame();
 
   WaylandClient& m_client;
-  GlSharedContext& m_gl;
   RenderContext& m_renderContext;
   GreeterSurface& m_greeterSurface;
 

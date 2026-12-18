@@ -1,0 +1,49 @@
+name: Verify release tag
+
+on:
+  workflow_call:
+    outputs:
+      commit:
+        description: Verified release commit
+        value: ${{ jobs.verify.outputs.commit }}
+      tag_object:
+        description: Verified annotated tag object
+        value: ${{ jobs.verify.outputs.tag_object }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify release signature
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.signature.outputs.commit }}
+      tag_object: ${{ steps.signature.outputs.tag_object }}
+
+    steps:
+      - name: Check out trusted release policy
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: policy
+          persist-credentials: false
+
+      - name: Check out triggering commit and tags
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify approved OpenPGP signature and release version
+        id: signature
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_COMMIT: ${{ github.sha }}
+        run: |
+          python3 policy/.github/workflows/scripts/verify_release_tag.py verify \
+            --policy policy --repository source \
+            --tag "$RELEASE_TAG" --expected-commit "$RELEASE_COMMIT" \
+            --github-output "$GITHUB_OUTPUT"
