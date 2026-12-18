@@ -48,6 +48,8 @@ public:
   void setBoundOutputName(std::string outputName);
   void setWallpaperSpanParams(const WallpaperSpanParams& params);
   void setGreetdClient(GreetdClient* client);
+  // Start PAM right away so pam_fprintd can scan without pressing Enter first.
+  void startFingerprintAuth();
   void setUsername(const std::string& username);
   // Short label of the active keyboard layout (e.g. "FR"); empty hides the indicator.
   void setKeyboardLayoutText(const std::string& text);
@@ -56,9 +58,13 @@ public:
   void setOnUserSelectionRequested(std::function<bool()> callback);
   void setOnAuthBeginRequested(std::function<bool(GreeterSurface*)> callback);
   void setOnAuthEnded(std::function<void(GreeterSurface*)> callback);
+  // A password was submitted here while another display owns the attempt.
+  void setOnAuthInputForwarded(std::function<bool(GreeterSurface*)> callback);
+  void setOnAuthInteractivityChanged(std::function<void(GreeterSurface*)> callback);
   void setOnGreetdTransportError(std::function<void(const GreetdError&)> callback);
   void setKeyboardOwner(bool owner) noexcept;
 
+  void mirrorAuthStatusFrom(const GreeterSurface& other);
   void mirrorStateFrom(const GreeterSurface& other);
 
   // Drive the greetd auth conversation forward when its socket is readable.
@@ -67,13 +73,20 @@ public:
   // can no longer make progress.
   void setGreetdUnavailable(std::string_view reason);
   // Prevent this surface from starting a second conversation on the shared
-  // greetd connection while another output owns authentication.
-  void setSharedAuthBlocked(bool blocked);
+  // greetd connection while another output owns authentication. ownerBusy
+  // mirrors the owner's state, which this surface cannot observe.
+  void setSharedAuthBlocked(bool blocked, bool ownerBusy = false);
+  // Apply a password submitted on another display.
+  [[nodiscard]] bool acceptAuthInputFrom(const GreeterSurface& source);
+  // True while a request in flight disables password input.
+  [[nodiscard]] bool authInputBusy() const noexcept;
   // Cancel before changing the shared account selection. Keep ownership until
   // the cancel reply; refuse changes once the session handoff has started.
   [[nodiscard]] bool cancelAuthentication();
   // True while this surface is mid-conversation with greetd.
   [[nodiscard]] bool authInProgress() const noexcept { return m_authenticating; }
+  // Text currently shown on this surface's status line.
+  [[nodiscard]] const std::string& statusText() const noexcept { return m_status; }
 
   void onPointerLeave();
   void onPointerEvent(float x, float y, std::uint32_t button, bool pressed);
@@ -104,6 +117,7 @@ private:
   void syncScaledTypography();
   void layoutScene(std::uint32_t width, std::uint32_t height);
   void tryAuthenticate();
+  [[nodiscard]] bool submitPassword(const std::string& password);
   void handleGreetdResponse(const GreetdResponse& response);
   void handleAuthMessage(const GreetdAuthMessage& message);
   void postAuthResponse(const std::string& data);
@@ -248,6 +262,7 @@ private:
   bool m_canRebootToFirmware = false;
 
   bool m_allowEmptyPassword = false;
+  bool m_autoStartPam = false;
 
   // greetd replies in request order, so m_pendingReplies (a FIFO of these) tells
   // which request each reply answers.
@@ -260,6 +275,14 @@ private:
 
   [[nodiscard]] bool awaitingReply() const noexcept { return !m_pendingReplies.empty(); }
 
+  // Live conversation: session created or a reply (incl. cancel ack) outstanding.
+  [[nodiscard]] bool authSessionLive() const noexcept { return m_authSessionStarted || awaitingReply(); }
+
+  // Cancel intended but not yet acked (deferred or queued); input stays live.
+  [[nodiscard]] bool cancelRequested() const noexcept {
+    return m_authCancelRequested || (!m_pendingReplies.empty() && m_pendingReplies.front() == AuthRequest::Cancel);
+  }
+
   std::string m_username;
   std::string m_password;
   std::string m_status;
@@ -267,16 +290,21 @@ private:
   bool m_authenticating = false;
   bool m_greetdUnavailable = false;
   bool m_sharedAuthBlocked = false;
+  bool m_ownerAuthBusy = false;
   bool m_authSessionStarted = false;
   bool m_authCancelRequested = false;
   bool m_secretPromptWaiting = false; // greetd wants secret input from the user
   bool m_hasPendingResponse = false;  // user-supplied input armed for next prompt
+  bool m_fingerprintAuth = false;     // session started without input; scanning fingerprint
+  bool m_restartFingerprintAfterCancel = false;
   std::string m_pendingResponse;
   std::deque<AuthRequest> m_pendingReplies;
   std::function<void()> m_onExitRequested;
   std::function<bool()> m_onUserSelectionRequested;
   std::function<bool(GreeterSurface*)> m_onAuthBeginRequested;
   std::function<void(GreeterSurface*)> m_onAuthEnded;
+  std::function<bool(GreeterSurface*)> m_onAuthInputForwarded;
+  std::function<void(GreeterSurface*)> m_onAuthInteractivityChanged;
   std::function<void(const GreetdError&)> m_onGreetdTransportError;
   TextureHandle m_brandLogoTexture{};
   TextureHandle m_headerAvatarTexture{};

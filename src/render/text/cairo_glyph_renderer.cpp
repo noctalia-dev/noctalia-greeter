@@ -1,6 +1,5 @@
 #include "render/text/cairo_glyph_renderer.h"
 
-#include "core/log.h"
 #include "render/backend/render_backend.h"
 #include "render/core/texture_manager.h"
 
@@ -16,8 +15,6 @@
 #include <vector>
 
 namespace {
-
-  constexpr Logger kLog("text");
 
   constexpr std::uint32_t kSizeQuant = 64;
   constexpr std::uint32_t kScaleQuant = 64;
@@ -276,15 +273,15 @@ CairoGlyphRenderer::CacheEntry* CairoGlyphRenderer::lookupOrRasterize(char32_t c
   cairo_destroy(cr);
   cairo_surface_flush(surface);
 
-  const int stride = cairo_image_surface_get_stride(surface);
+  const auto stride = static_cast<std::size_t>(cairo_image_surface_get_stride(surface));
   unsigned char* data = cairo_image_surface_get_data(surface);
 
   // Repack tightly to pxWidth bytes per row (cairo's stride is 4-byte aligned).
-  std::vector<unsigned char> tight(static_cast<std::size_t>(pxWidth) * static_cast<std::size_t>(pxHeight));
-  for (int y = 0; y < pxHeight; ++y) {
-    std::memcpy(
-        tight.data() + static_cast<std::size_t>(y) * pxWidth, data + y * stride, static_cast<std::size_t>(pxWidth)
-    );
+  const auto rowBytes = static_cast<std::size_t>(pxWidth);
+  const auto rows = static_cast<std::size_t>(pxHeight);
+  std::vector<unsigned char> tight(rowBytes * rows);
+  for (std::size_t y = 0; y < rows; ++y) {
+    std::memcpy(tight.data() + y * rowBytes, data + y * stride, rowBytes);
   }
   cairo_surface_destroy(surface);
   cairo_scaled_font_destroy(scaledFont);
@@ -299,7 +296,7 @@ CairoGlyphRenderer::CacheEntry* CairoGlyphRenderer::lookupOrRasterize(char32_t c
   if (entry.texture.id == 0) {
     return nullptr;
   }
-  entry.bytes = static_cast<std::size_t>(pxWidth) * static_cast<std::size_t>(pxHeight);
+  entry.bytes = tight.size();
 
   const float invScale = 1.0f / m_contentScale;
   entry.metrics = metrics_from_extents(extents, invScale);

@@ -31,6 +31,10 @@ just lint
 `just build` configures and compiles the debug build in `build/`. `just format` changes C++ files, while
 `just format-check` checks them without modifying the working tree. `just lint` runs cppcheck over `src/`.
 
+The debug and AddressSanitizer recipes use `-Og` so toolchains that enable `_FORTIFY_SOURCE` can keep their checks
+active. For the same setting in a manual Meson debug build, pass `-Doptimization=g` to `meson setup`. Every `just`
+build treats compiler warnings as errors (`-Dwerror=true`); plain Meson builds, as packagers run them, do not.
+
 Useful build variants and run targets:
 
 ```sh
@@ -90,8 +94,9 @@ Choose verification that exercises the behavior being changed:
 
 Run `meson test -C build greeter-frame-loop --print-errorlogs` for frame scheduling changes. It runs the real greeter
 window and EGL renderer under the bundled compositor's headless backend, checks callback registration before buffer
-swaps, and exercises animation, idle, redraw, layout, and restart behavior. It needs Mesa software rendering; no running
-Wayland session or greetd setup is required.
+swaps, and exercises animation, idle, redraw, layout, and restart behavior. It and the headless login tests need Mesa
+software rendering with Wayland EGL platform support; no running Wayland session or greetd setup is required. Meson
+skips these tests if the EGL driver does not advertise Wayland support (for example, Mesa built without Wayland).
 
 A compositor session can affect the user's display. Before testing an installed greetd setup or any command that may
 interrupt a live session, make the test environment explicit and keep a recovery terminal available. `just recover`
@@ -106,6 +111,34 @@ current behavior or a non-obvious constraint, not record rejected alternatives.
 For changes to configuration or user-visible behavior, update the relevant page under [`docs/user/`](docs/user/) and,
 when appropriate, [`examples/greeter.toml`](examples/greeter.toml) in the same pull request. Keep installation and
 runtime setup details in `README.md` when they apply to users rather than only contributors.
+
+## Releases and signing
+
+The literal `version:` in the root `meson.build` project declaration is the canonical build version. The release tag must be `v` followed by that exact version. Replace `vX.Y.Z` below with the matching tag. Release tags must be annotated OpenPGP-signed tags made by a maintainer in [MAINTAINERS.md](MAINTAINERS.md). Valid signing subkeys bound to a listed primary fingerprint are accepted. A signed commit with a lightweight tag does not satisfy this policy.
+
+Merge the release workflow, verifier and signing policy into the default branch before releasing. After committing the intended version, create, verify and push the signed tag locally:
+
+```sh
+git -c gpg.format=openpgp tag -s vX.Y.Z -m "Release vX.Y.Z"
+git verify-tag vX.Y.Z
+git push origin vX.Y.Z
+```
+
+The verification job reads `MAINTAINERS.md`, `.github/release_keys/` and the verifier from the default branch, independently of the tagged source. It checks the signature, tag name, version and triggering commit before publication. The publication job checks out that verified commit and refuses a changed remote tag object before creating the GitHub release with generated notes. The workflow never creates or moves tags. The `gh release create --verify-tag` option checks tag existence; the separate verification job checks the OpenPGP signature.
+
+Store exactly one armored public key per maintainer at `.github/release_keys/<lowercase-primary-fingerprint>.asc`. Public-key fingerprints must match the full primary fingerprints in `MAINTAINERS.md`. Verification uses a temporary keyring, requires no maintainer private key in CI and retrieves no keys from a keyserver. Invalid, missing, expired, revoked or unapproved tag signatures stop publication. The Release signing checks workflow validates the public-key policy on pull requests and pushes to main or master, including Markdown-only policy changes.
+
+To add, rotate or remove a key, update the maintainer table and public key files together. Sign that change's commit with a previously approved key as required by `MAINTAINERS.md`, and have reviewers check it against the previous list. A newly added key cannot authorize its own addition. Current default-branch policy also governs reruns of older releases.
+
+Run the public-key check locally with Python 3 and GnuPG:
+
+```sh
+python3 .github/workflows/scripts/verify_release_tag.py check-policy --policy .
+```
+
+This step enforces tag signatures. Archive signing remains separate under the policy in `MAINTAINERS.md`.
+
+Arch Linux's stable `noctalia-greeter` package is maintained in the official Extra repository. Development snapshots remain available as `noctalia-greeter-git` in the AUR; see the [installation guide](docs/user/installation.md#arch-linux).
 
 ## Pull request process
 

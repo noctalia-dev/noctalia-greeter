@@ -1,9 +1,11 @@
 project('noctalia-greeter', ['c', 'cpp'],
-  version: '1.7.1',
+  version: '1.7.3',
   default_options: [
     'cpp_std=c++20',
     'cpp_extensions=false',
     'warning_level=0',
+    # Packagers build without -Werror so a new compiler warning cannot break them; just recipes turn it on.
+    'werror=false',
     'b_ndebug=if-release',
     'c_args=-Wno-error=switch',
   ],
@@ -39,13 +41,13 @@ pangocairo_dep     = dependency('pangocairo')
 pangoft2_dep       = dependency('pangoft2')
 librsvg_dep        = dependency('librsvg-2.0')
 libxml2_dep        = dependency('libxml-2.0')
-glib_dep           = dependency('glib-2.0')
+glib_dep           = dependency('glib-2.0', include_type: 'system')
 gobject_dep        = dependency('gobject-2.0')
 gio_dep            = dependency('gio-2.0')
 wayland_server_dep = dependency('wayland-server')
 tomlplusplus_dep   = dependency('tomlplusplus')
 nlohmann_dep       = dependency('nlohmann_json')
-wlroots_dep = dependency('wlroots-0.20')
+wlroots_dep = dependency('wlroots-0.20', include_type: 'system')
 libinput_dep = dependency('libinput')
 
 egl_dep = dependency('egl', required: false)
@@ -299,6 +301,7 @@ install_data(
 
 noctalia_greeter_compositor_executable = executable('noctalia-greeter-compositor',
   sources: files(
+    'src/compositor/drm_device_filter.c',
     'src/compositor/noctalia_compositor.c',
     'src/compositor/output_layout_move.c',
     'src/compositor/output_render.c',
@@ -487,6 +490,19 @@ output_render_test = executable(
 
 test('output-render', output_render_test)
 
+drm_device_filter_test = executable(
+  'drm-device-filter-test',
+  sources: files(
+    'tests/drm_device_filter_test.c',
+    'src/compositor/drm_device_filter.c',
+  ),
+  include_directories: include_directories('src'),
+  c_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion'],
+  build_by_default: false,
+)
+
+test('drm-device-filter', drm_device_filter_test)
+
 output_identity_test = executable(
   'output-identity-test',
   sources: files(
@@ -540,6 +556,16 @@ time_locale_test = executable(
 
 test('time-locale', time_locale_test)
 
+wayland_egl_test_runner = executable(
+  'wayland-egl-test-runner',
+  sources: files('tests/wayland_egl_test_runner.cpp'),
+  dependencies: [egl_dep],
+  cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
+  build_by_default: false,
+)
+
+_wayland_egl_test_env = ['LIBGL_ALWAYS_SOFTWARE=1', 'EGL_PLATFORM=wayland']
+
 greeter_frame_loop_test = executable(
   'greeter-frame-loop-test',
   sources: files('tests/greeter_frame_loop_test.cpp'),
@@ -555,12 +581,14 @@ greeter_frame_loop_test = executable(
 
 test(
   'greeter-frame-loop',
-  find_program('sh'),
+  wayland_egl_test_runner,
   args: [
+    find_program('sh').full_path(),
     meson.project_source_root() / 'tests/greeter_frame_loop_test.sh',
     noctalia_greeter_compositor_executable,
     greeter_frame_loop_test,
   ],
+  env: _wayland_egl_test_env,
   timeout: 30,
 )
 
@@ -571,18 +599,20 @@ greeter_user_switch_test = executable(
   dependencies: _greeter_dependencies + [dependency('threads')],
   include_directories: _greeter_inc,
   cpp_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow'],
-  link_args: ['-Wl,--wrap=wl_proxy_add_listener', '-Wl,--wrap=poll'],
+  link_args: ['-Wl,--wrap=wl_proxy_add_listener', '-Wl,--wrap=wl_display_get_fd'],
   build_by_default: false,
 )
 
 test(
   'greeter-user-switch',
-  find_program('sh'),
+  wayland_egl_test_runner,
   args: [
+    find_program('sh').full_path(),
     meson.project_source_root() / 'tests/greeter_user_switch_test.sh',
     noctalia_greeter_compositor_executable,
     greeter_user_switch_test,
   ],
+  env: _wayland_egl_test_env,
   timeout: 60,
 )
 
@@ -598,12 +628,14 @@ greeter_login_flow_test = executable(
 
 test(
   'greeter-login-flow',
-  find_program('python3'),
+  wayland_egl_test_runner,
   args: [
+    find_program('python3').full_path(),
     meson.project_source_root() / 'tests/greeter_login_flow_test.py',
     noctalia_greeter_compositor_executable,
     greeter_login_flow_test,
   ],
+  env: _wayland_egl_test_env,
   timeout: 60,
 )
 
