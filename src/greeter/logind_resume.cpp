@@ -45,7 +45,13 @@ bool LogindResumeMonitor::start(Callback onResume) {
     return false;
   }
 
-  m_context = g_main_context_ref(g_main_context_default());
+  auto* context = g_main_context_default();
+  if (!g_main_context_acquire(context)) {
+    kLog.warn("failed to acquire default main context");
+    g_object_unref(connection);
+    return false;
+  }
+  m_context = g_main_context_ref(context);
   m_onResume = std::move(onResume);
   m_connection = connection;
   m_subscription = g_dbus_connection_signal_subscribe(
@@ -72,7 +78,9 @@ void LogindResumeMonitor::stop() {
     m_connection = nullptr;
   }
   if (m_context != nullptr) {
-    g_main_context_unref(static_cast<GMainContext*>(m_context));
+    auto* context = static_cast<GMainContext*>(m_context);
+    g_main_context_release(context);
+    g_main_context_unref(context);
     m_context = nullptr;
   }
   m_onResume = nullptr;
@@ -87,17 +95,10 @@ void LogindResumeMonitor::prepareDispatch(int& maxPriority, GPollFD& pollFd, int
   }
 
   auto* context = static_cast<GMainContext*>(m_context);
-  if (!g_main_context_prepare(context, &maxPriority)) {
-    if (g_main_context_pending(context)) {
-      g_main_context_dispatch(context);
-    }
-    return;
-  }
+  g_main_context_prepare(context, &maxPriority);
 
   gint glibTimeout = timeoutMs;
-  if (!g_main_context_query(context, maxPriority, &glibTimeout, &pollFd, 1)) {
-    return;
-  }
+  g_main_context_query(context, maxPriority, &glibTimeout, &pollFd, 1);
 
   if (glibTimeout >= 0 && (timeoutMs < 0 || glibTimeout < timeoutMs)) {
     timeoutMs = glibTimeout;

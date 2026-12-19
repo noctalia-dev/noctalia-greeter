@@ -221,11 +221,14 @@ int Greeter::run(WaylandClient& client, const std::atomic<bool>& shutdownRequest
     }
 
     const int pollResult = poll(pfds, static_cast<nfds_t>(pollCount), pollTimeout);
-    if (pollResult > 0) {
-      if (glibIndex >= 0 && pfds[glibIndex].revents != 0) {
+    if (resumeMonitor.active()) {
+      glibPoll.revents = 0;
+      if (pollResult > 0 && glibIndex >= 0) {
         glibPoll.revents = static_cast<gushort>(pfds[glibIndex].revents);
-        resumeMonitor.checkDispatch(glibPriority, glibPoll);
       }
+      resumeMonitor.checkDispatch(glibPriority, glibPoll);
+    }
+    if (pollResult > 0) {
       if ((pfds[0].revents & POLLIN) != 0) {
         wl_display_read_events(display);
       } else {
