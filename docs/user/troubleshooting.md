@@ -130,7 +130,9 @@ desktop session uses a different DRM mode, set
 mode; both dimensions are required when either is set. See
 [Match the desktop output mode](displays.md#match-the-desktop-output-mode).
 For monitors with different refresh rates, set `[output].refresh_rate` to a
-mapping such as `"DP-1:120; HDMI-A-1:60"`.
+mapping such as `"DP-1:120; HDMI-A-1:60"`. If the desktop uses a custom mode
+that the display does not advertise, set `[output].modelines` to the same
+timing. See [Use a custom modeline](displays.md#use-a-custom-modeline).
 
 ### Atomic commit failure during direct scan-out
 
