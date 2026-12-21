@@ -1119,6 +1119,16 @@ static void schedule_output_frames(struct greeter_server* server) {
   }
 }
 
+static bool any_view_mapped(const struct greeter_server* server) {
+  const struct greeter_output* output;
+  wl_list_for_each(output, &server->outputs, link) {
+    if (output->view != NULL && output->view->mapped) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static void handle_output_frame(struct wl_listener* listener, void* data) {
   (void)data;
   struct greeter_output* output = wl_container_of(listener, output, frame);
@@ -1129,6 +1139,14 @@ static void handle_output_frame(struct wl_listener* listener, void* data) {
   // to commit produces Atomic commit failed / Failed to disable CRTC noise and
   // can race choose_outputs() against a half-torn-down seat.
   if (!session_is_active(server) || !output->wlr_output->enabled || scene_output == NULL) {
+    return;
+  }
+  // Once the greeter has started, keep its last frame while none of its
+  // surfaces are mapped. After a successful login the greeter destroys its
+  // windows and exits before this compositor does; repainting then would show
+  // an empty black scene until the session's compositor draws its first frame.
+  // Painting resumes as soon as a surface maps again.
+  if (server->child_launched && !any_view_mapped(server)) {
     return;
   }
   if (!wlr_scene_output_commit(scene_output, NULL)) {
