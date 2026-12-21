@@ -5,6 +5,7 @@
 #include "greeter/greeter_config_store.h"
 #include "greeter/privileged_state_paths.h"
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <cerrno>
@@ -214,6 +215,41 @@ namespace {
     return count;
   }
 
+  // Per-connector merge: staged entries win, existing entries for other connectors are kept.
+  // Noctalia skips the layout sync with a single output but still stages that output's
+  // scale/transform; replacing the whole value would drop the scales of the synced
+  // multi-output layout (e.g. a docked 1.25x monitor falls back to 1.0 and overlaps).
+  [[nodiscard]] std::string mergeOutputMapping(const std::optional<std::string>& existing, std::string_view staged) {
+    constexpr std::size_t kMaxEntries = 16;
+    std::vector<std::string> names;
+    std::vector<std::string> entries;
+    auto add = [&](const std::string_view entry) {
+      const std::string trimmed = trim(entry);
+      const std::size_t colon = trimmed.rfind(':');
+      if (colon == std::string::npos || colon == 0) {
+        return;
+      }
+      const std::string name = trim(trimmed.substr(0, colon));
+      if (name.empty() || entries.size() >= kMaxEntries || std::ranges::find(names, name) != names.end()) {
+        return;
+      }
+      names.push_back(name);
+      entries.push_back(trimmed);
+    };
+    forEachOutputMappingEntry(staged, add);
+    if (existing.has_value()) {
+      forEachOutputMappingEntry(*existing, add);
+    }
+    std::string merged;
+    for (const auto& entry : entries) {
+      if (!merged.empty()) {
+        merged += "; ";
+      }
+      merged += entry;
+    }
+    return merged;
+  }
+
   [[nodiscard]] bool setPathMode(const std::filesystem::path& path, const mode_t mode, std::string& errorOut) {
     return greeter::privileged_state::setMode(path, mode, errorOut);
   }
@@ -376,14 +412,14 @@ namespace greeter {
         kLog.warn("refusing to apply invalid staged output transforms");
         return false;
       }
-      sync.outputTransforms = *stagedOutputTransforms;
+      sync.outputTransforms = mergeOutputMapping(sync.outputTransforms, *stagedOutputTransforms);
     }
     if (stagedOutputScales.has_value()) {
       if (stagedOutputScales->empty() || countValidOutputScaleEntries(*stagedOutputScales) == 0) {
         kLog.warn("refusing to apply invalid staged output scales");
         return false;
       }
-      sync.outputScales = *stagedOutputScales;
+      sync.outputScales = mergeOutputMapping(sync.outputScales, *stagedOutputScales);
     }
     if (appearanceUpdate.has_value()) {
       sync.appearance = appearanceUpdate->appearance;
