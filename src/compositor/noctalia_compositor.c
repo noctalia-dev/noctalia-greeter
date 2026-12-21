@@ -244,6 +244,9 @@ struct greeter_output_refresh_rate {
 
 struct greeter_server {
   struct wl_display* display;
+  // True while wlr_backend_start() announces the outputs found at startup.
+  bool backend_starting;
+  bool outputs_deferred;
   struct wlr_backend* backend;
   struct wlr_session* session;
   struct wlr_renderer* renderer;
@@ -921,6 +924,60 @@ static bool any_lid_closed(const struct greeter_server* server) {
     }
   }
   return false;
+}
+
+static bool output_name_known(const struct greeter_server* server, const char* name) {
+  const struct greeter_output* output;
+  wl_list_for_each(output, &server->outputs, link) {
+    if (strcmp(output->wlr_output->name, name) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// wlroots announces the connectors found at startup one at a time, and each
+// announcement enables outputs right away. With the lid closed the internal
+// panel is often announced before the external outputs; enabling it then
+// costs a full panel power-up only to suppress it again. Report external
+// connectors that sysfs already shows as connected but wlroots has not
+// announced yet, so the internal output can wait for them.
+static bool external_output_pending(const struct greeter_server* server) {
+  DIR* dir = opendir("/sys/class/drm");
+  if (dir == NULL) {
+    return false;
+  }
+  bool pending = false;
+  const struct dirent* entry;
+  while (!pending && (entry = readdir(dir)) != NULL) {
+    if (strncmp(entry->d_name, "card", 4) != 0) {
+      continue;
+    }
+    const char* dash = strchr(entry->d_name, '-');
+    if (dash == NULL || dash[1] == '\0') {
+      continue;
+    }
+    const char* name = dash + 1;
+    if (greeter_output_name_is_internal(name) || output_name_known(server, name)) {
+      continue;
+    }
+    char path[PATH_MAX];
+    int len = snprintf(path, sizeof(path), "/sys/class/drm/%s/status", entry->d_name);
+    if (len < 0 || (size_t)len >= sizeof(path)) {
+      continue;
+    }
+    FILE* file = fopen(path, "r");
+    if (file == NULL) {
+      continue;
+    }
+    char status[32] = {0};
+    if (fgets(status, sizeof(status), file) != NULL && strncmp(status, "connected", 9) == 0) {
+      pending = true;
+    }
+    fclose(file);
+  }
+  closedir(dir);
+  return pending;
 }
 
 static bool any_external_output_connected(const struct greeter_server* server) {
@@ -1748,6 +1805,14 @@ static void choose_outputs(struct greeter_server* server) {
   }
 
   if (use_all) {
+    if (server->backend_starting
+        && any_lid_closed(server)
+        && !any_external_output_connected(server)
+        && external_output_pending(server)) {
+      wlr_log(WLR_INFO, "lid closed: waiting for external outputs before enabling the internal one");
+      server->outputs_deferred = true;
+      return;
+    }
     const bool suppress_internal = any_lid_closed(server) && any_external_output_connected(server);
     layout_all_outputs(server, suppress_internal);
     if (suppress_internal && any_external_output_active(server)) {
@@ -2866,10 +2931,18 @@ int main(int argc, char** argv) {
   setenv("WAYLAND_DISPLAY", socket, 1);
   unsetenv("DISPLAY");
 
+  server.backend_starting = true;
   if (!wlr_backend_start(server.backend)) {
     compositor_log_stderr(LOG_ERR, "failed to start wlroots backend\n");
     cleanup_server_resources(&server);
     return 1;
+  }
+  server.backend_starting = false;
+  // If the internal output waited for external ones, choose again now that
+  // every startup output has been announced (lights eDP if none came up).
+  if (server.outputs_deferred) {
+    server.outputs_deferred = false;
+    choose_outputs(&server);
   }
 
   if (server.session != NULL) {

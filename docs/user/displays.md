@@ -48,7 +48,9 @@ a usable mode.
 On laptops, the compositor follows the libinput lid switch. While the lid is
 closed and an external display can be enabled, internal `eDP-*` and `LVDS-*`
 outputs are disabled and removed from the greeter layout. They return when the
-lid opens or the last usable external display disappears. An explicit
+lid opens or the last usable external display disappears. At startup with the
+lid closed, internal outputs wait until the connected external displays have
+been detected, so the closed panel is not powered on first. An explicit
 `[output].name` pin takes precedence over automatic lid handling.
 
 To show it on only one monitor, pin that connector:
