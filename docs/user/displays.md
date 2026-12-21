@@ -104,7 +104,10 @@ scales.
 Noctalia can copy layout, transform, and effective scale values from the
 desktop session through xdg-output. It records a layout only when multiple
 ready outputs report distinct positions; transforms and scales need at least
-one ready output. See [Sync with Noctalia](sync.md). Values declared in
+one ready output. A sync updates the transform and scale entries of the outputs
+it reports and keeps the stored entries of other outputs, so syncing with only
+the laptop panel does not drop the scales of a docked layout. See
+[Sync with Noctalia](sync.md). Values declared in
 `greeter.toml` take precedence over synchronized values in `sync.toml`.
 
 ## Match the desktop output mode
