@@ -256,7 +256,10 @@ The greeter client keeps running while the outputs are blanked. A key press,
 mouse button press, or touch wakes them and restarts the idle timer. Pointer
 motion and scrolling wake an already blanked screen, but do not reset the timer
 while the screen is on. This prevents motion noise from a wireless mouse from
-keeping the greeter awake indefinitely.
+keeping the greeter awake indefinitely. Opening the laptop lid also wakes the
+outputs, as does an input device that connects while they are blanked. A
+sleeping Bluetooth keyboard or mouse uses the first press or motion to
+reconnect, so that event never reaches the greeter.
 
 `NOCTALIA_GREETER_IDLE_TIMEOUT` overrides the config value when set. Because
 greetd starts the greeter with an empty environment, add the variable to its
