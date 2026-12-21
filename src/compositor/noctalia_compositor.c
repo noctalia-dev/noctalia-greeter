@@ -2201,6 +2201,9 @@ static void handle_switch_toggle(struct wl_listener* listener, void* data) {
   }
   device->lid_closed = closed;
   wlr_log(WLR_INFO, "lid switch: %s", closed ? "closed" : "open");
+  if (!closed) {
+    note_activity(device->server);
+  }
   choose_outputs(device->server);
 }
 
@@ -2240,25 +2243,32 @@ static void handle_new_input(struct wl_listener* listener, void* data) {
   }
   struct wlr_input_device* device = data;
   uint32_t caps = server->seat->capabilities;
+  bool wake_device = false;
 
   switch (device->type) {
   case WLR_INPUT_DEVICE_KEYBOARD:
     add_keyboard(server, device);
     recompute_keyboard_capability(server);
+    if (server->screens_blanked) {
+      note_activity(server);
+    }
     return;
   case WLR_INPUT_DEVICE_POINTER:
     configure_libinput_touchpad(device);
     configure_libinput_pointer(server, device);
     wlr_cursor_attach_input_device(server->cursor, device);
     caps |= WL_SEAT_CAPABILITY_POINTER;
+    wake_device = true;
     break;
   case WLR_INPUT_DEVICE_TOUCH:
     wlr_cursor_attach_input_device(server->cursor, device);
     caps |= WL_SEAT_CAPABILITY_TOUCH;
+    wake_device = true;
     break;
   case WLR_INPUT_DEVICE_TABLET:
     wlr_cursor_attach_input_device(server->cursor, device);
     caps |= WL_SEAT_CAPABILITY_POINTER;
+    wake_device = true;
     break;
   case WLR_INPUT_DEVICE_SWITCH:
     add_switch(server, device);
@@ -2268,6 +2278,11 @@ static void handle_new_input(struct wl_listener* listener, void* data) {
   }
 
   wlr_seat_set_capabilities(server->seat, caps);
+  // Waking a sleeping Bluetooth keyboard/mouse consumes the initial press or
+  // motion during reconnect; treat hotplug while blanked as a wake event.
+  if (wake_device && server->screens_blanked) {
+    note_activity(server);
+  }
 }
 
 static void handle_session_active(struct wl_listener* listener, void* data) {
