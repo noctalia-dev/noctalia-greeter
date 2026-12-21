@@ -2,6 +2,7 @@
 
 #include "compositor/drm_device_filter.h"
 #include "compositor/output_layout_move.h"
+#include "compositor/output_modeline.h"
 #include "compositor/output_render.h"
 #include "compositor/pointer_config.h"
 #include "compositor/system_keyboard_config.h"
@@ -29,6 +30,7 @@
 #include <wayland-server-core.h>
 #include <wayland-server-protocol.h>
 #include <wlr/backend.h>
+#include <wlr/backend/drm.h>
 #include <wlr/backend/libinput.h>
 #include <wlr/backend/session.h>
 #include <wlr/interfaces/wlr_keyboard.h>
@@ -242,6 +244,11 @@ struct greeter_output_refresh_rate {
   int refresh_mhz;
 };
 
+struct greeter_output_modeline {
+  char identifier[512];
+  drmModeModeInfo mode;
+};
+
 struct greeter_server {
   struct wl_display* display;
   struct wlr_backend* backend;
@@ -292,6 +299,8 @@ struct greeter_server {
   size_t output_scale_count;
   struct greeter_output_refresh_rate output_refresh_rates[16];
   size_t output_refresh_rate_count;
+  struct greeter_output_modeline output_modelines[16];
+  size_t output_modeline_count;
   int idle_timeout_sec;
   struct timespec last_activity;
   int idle_timerfd;
@@ -696,6 +705,40 @@ static void parse_output_refresh_rate_map(struct greeter_server* server, char* v
   }
 }
 
+static void parse_output_modeline_map(struct greeter_server* server, char* value) {
+  server->output_modeline_count = 0;
+  char* saveptr = NULL;
+  for (char* token = strtok_r(value, ";", &saveptr); token != NULL; token = strtok_r(NULL, ";", &saveptr)) {
+    if (server->output_modeline_count >= sizeof(server->output_modelines) / sizeof(server->output_modelines[0])) {
+      wlr_log(
+          WLR_ERROR, "output.modelines: too many entries (max %zu)",
+          sizeof(server->output_modelines) / sizeof(server->output_modelines[0])
+      );
+      break;
+    }
+    // Modelines contain no colons, so the last colon separates the identifier.
+    char* colon = strrchr(token, ':');
+    struct greeter_output_modeline entry;
+    if (colon == NULL || colon == token) {
+      wlr_log(WLR_ERROR, "output.modelines: invalid entry '%s' (use IDENTIFIER:CLOCK HDISP ... VTOTAL)", token);
+      continue;
+    }
+    *colon = '\0';
+    char* identifier = trim(token);
+    char* modeline = trim(colon + 1);
+    if (identifier[0] == '\0' || !output_modeline_parse(modeline, &entry.mode)) {
+      wlr_log(WLR_ERROR, "output.modelines: invalid entry '%s:%s'", identifier, modeline);
+      continue;
+    }
+    snprintf(entry.identifier, sizeof(entry.identifier), "%s", identifier);
+    server->output_modelines[server->output_modeline_count++] = entry;
+    wlr_log(
+        WLR_INFO, "output modeline: %s -> %dx%d @ %.3f MHz", entry.identifier, entry.mode.hdisplay,
+        entry.mode.vdisplay, entry.mode.clock / 1000.0
+    );
+  }
+}
+
 static void read_greeter_config(struct greeter_server* server) {
   server->preferred_output[0] = '\0';
   server->manual_scale = 0.0f;
@@ -705,6 +748,7 @@ static void read_greeter_config(struct greeter_server* server) {
   server->output_transform_count = 0;
   server->output_scale_count = 0;
   server->output_refresh_rate_count = 0;
+  server->output_modeline_count = 0;
   server->idle_timeout_sec = 0;
   server->cursor_theme[0] = '\0';
   server->cursor_size = 0;
@@ -799,6 +843,11 @@ static void read_greeter_config(struct greeter_server* server) {
     char refresh_rate_map[4096];
     snprintf(refresh_rate_map, sizeof(refresh_rate_map), "%s", config.output_refresh_rate_map);
     parse_output_refresh_rate_map(server, refresh_rate_map);
+  }
+  if (config.output_modelines[0] != '\0') {
+    char modelines[4096];
+    snprintf(modelines, sizeof(modelines), "%s", config.output_modelines);
+    parse_output_modeline_map(server, modelines);
   }
 }
 
@@ -1386,6 +1435,26 @@ static void restore_lid_suppressed_output(struct greeter_output* output) {
   wlr_log(WLR_INFO, "restored internal output %s", output->wlr_output->name);
 }
 
+// Registers the configured modeline for this output with the DRM backend and
+// returns it, or NULL when none is configured or the output is not a DRM output.
+static struct wlr_output_mode* custom_output_mode(const struct greeter_server* server, struct wlr_output* wlr_output) {
+  for (size_t i = 0; i < server->output_modeline_count; ++i) {
+    if (!output_matches_identifier(wlr_output, server->output_modelines[i].identifier)) {
+      continue;
+    }
+    if (!wlr_output_is_drm(wlr_output)) {
+      wlr_log(WLR_INFO, "ignoring modeline for %s: not a DRM output", wlr_output->name);
+      return NULL;
+    }
+    struct wlr_output_mode* mode = wlr_drm_connector_add_mode(wlr_output, &server->output_modelines[i].mode);
+    if (mode == NULL) {
+      wlr_log(WLR_ERROR, "failed to add modeline for %s", wlr_output->name);
+    }
+    return mode;
+  }
+  return NULL;
+}
+
 static struct wlr_output_mode*
 select_mode_at_size(struct wlr_output* wlr_output, int width, int height, int refresh_mhz) {
   struct wlr_output_mode* highest = NULL;
@@ -1456,25 +1525,39 @@ static bool commit_output_enabled(struct greeter_output* output) {
     return false;
   }
 
-  struct wlr_output_state state;
-  wlr_output_state_init(&state);
-  wlr_output_state_set_enabled(&state, true);
   const int refresh_mhz = output_refresh_rate(server, output->wlr_output);
-  struct wlr_output_mode* mode =
+  struct wlr_output_mode* const custom_mode = custom_output_mode(server, output->wlr_output);
+  struct wlr_output_mode* const selected_mode =
       select_output_mode(output->wlr_output, server->manual_mode_width, server->manual_mode_height, refresh_mhz);
-  if (mode != NULL) {
-    wlr_output_state_set_mode(&state, mode);
-    wlr_log(WLR_INFO, "selected output mode: %dx%d @ %.3f Hz", mode->width, mode->height, mode->refresh / 1000.0);
-  }
   const enum wl_output_transform transform = transform_for_output(server, output->wlr_output);
-  wlr_output_state_set_transform(&state, transform);
-  const int mode_width = mode != NULL ? mode->width : 0;
-  const int mode_height = mode != NULL ? mode->height : 0;
-  const float scale = output_ui_scale(server, output->wlr_output, mode_width, mode_height);
-  wlr_output_state_set_scale(&state, scale);
-  const bool rendered = output_render_black(output->wlr_output, &state);
-  const bool ok = rendered && wlr_output_commit_state(output->wlr_output, &state);
-  wlr_output_state_finish(&state);
+  float scale = 1.0f;
+  bool ok = false;
+  // Try the configured modeline first. The link may not be able to drive it
+  // (for example a dock's MST bandwidth), so fall back to the advertised mode.
+  for (int attempt = custom_mode != NULL ? 0 : 1; attempt < 2 && !ok; ++attempt) {
+    struct wlr_output_mode* const mode = attempt == 0 ? custom_mode : selected_mode;
+    struct wlr_output_state state;
+    wlr_output_state_init(&state);
+    wlr_output_state_set_enabled(&state, true);
+    if (mode != NULL) {
+      wlr_output_state_set_mode(&state, mode);
+      wlr_log(
+          WLR_INFO, "selected output mode: %dx%d @ %.3f Hz%s", mode->width, mode->height, mode->refresh / 1000.0,
+          attempt == 0 ? " (modeline)" : ""
+      );
+    }
+    wlr_output_state_set_transform(&state, transform);
+    const int mode_width = mode != NULL ? mode->width : 0;
+    const int mode_height = mode != NULL ? mode->height : 0;
+    scale = output_ui_scale(server, output->wlr_output, mode_width, mode_height);
+    wlr_output_state_set_scale(&state, scale);
+    const bool rendered = output_render_black(output->wlr_output, &state);
+    ok = rendered && wlr_output_commit_state(output->wlr_output, &state);
+    wlr_output_state_finish(&state);
+    if (!ok && attempt == 0) {
+      wlr_log(WLR_ERROR, "modeline rejected for %s; using the advertised mode", output->wlr_output->name);
+    }
+  }
   if (!ok) {
     wlr_log(WLR_ERROR, "failed to enable output %s", output->wlr_output->name);
     return false;

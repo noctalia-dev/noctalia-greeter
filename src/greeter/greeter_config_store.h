@@ -64,6 +64,8 @@ namespace greeter::config {
     std::optional<int> outputModeHeight;
     std::optional<float> outputRefreshRate;
     std::optional<std::string> outputRefreshRateMap;
+    // Per-output custom DRM modes (IDENTIFIER:CLOCK HDISP HSS HSE HTOT VDISP VSS VSE VTOT [flags]; ...).
+    std::optional<std::string> outputModelines;
     std::optional<std::string> outputTransforms;
     // Per-connector scales (NAME:1.25; ...). Distinct from global outputScale.
     std::optional<std::string> outputScales;

@@ -153,6 +153,32 @@ before any output rotation is applied.
 Match the resolution and refresh rate to the desktop session to avoid an
 unnecessary mode change when logging in.
 
+### Use a custom modeline
+
+If the desktop session drives a display with a mode that its EDID does not
+advertise, such as a custom refresh rate, `refresh_rate` cannot select it.
+Give the greeter the same timing as a modeline instead:
+
+```toml
+[output]
+modelines = "Microstep MPG321UX OLED 0x01010101: 671.40 3840 3888 3920 4000 2160 2163 2168 2238 +hsync -vsync"
+```
+
+Each entry is an identifier, a colon, and an X11-style modeline without the
+name: the pixel clock in MHz, the horizontal display, sync start, sync end,
+and total, the same four vertical values, and optional `+hsync`, `-hsync`,
+`+vsync`, or `-vsync` flags. This is the format of niri's `modeline` and of the
+`cvt` and `gtf` tools. Separate entries for several displays with semicolons.
+
+A modeline takes precedence over `width`, `height`, and `refresh_rate` for that
+display. If the display or link rejects it, the compositor logs an error and
+uses the mode it would otherwise have chosen.
+
+:::caution
+A modeline the display cannot show leaves it blank. Test the timing in the
+desktop session before setting it here.
+:::
+
 ## Rotate an output
 
 For a portrait or flipped display, assign a transform to its connector:
