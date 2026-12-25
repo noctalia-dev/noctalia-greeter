@@ -8,6 +8,7 @@ namespace power {
 
   bool powerOff();
   bool reboot();
+  bool suspend();
   bool rebootToFirmwareSetup();
   [[nodiscard]] bool canRebootToFirmwareSetup();
   [[nodiscard]] bool hasSyncedAction(std::string_view action);
