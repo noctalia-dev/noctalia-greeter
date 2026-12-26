@@ -1007,6 +1007,7 @@ static int configured_layout_extents_max_x(struct greeter_server* server, bool s
   struct greeter_output* output;
   wl_list_for_each(output, &server->outputs, link) {
     if (!output->active
+        || output->layout_output == NULL
         || omit_output_for_lid(output, suppress_internal)
         || configured_output_index(server, output->wlr_output) < 0) {
       continue;
@@ -1576,7 +1577,7 @@ static bool enable_layout_output(struct greeter_output* output, int layout_x, in
 }
 
 static void warp_cursor_to_output_center(struct greeter_server* server, struct greeter_output* output) {
-  if (output == NULL || !output->active) {
+  if (output == NULL || !output->active || output->layout_output == NULL) {
     return;
   }
 
@@ -1623,7 +1624,11 @@ static void send_output_geometry(struct greeter_view* view) {
 }
 
 static void configure_view(struct greeter_view* view) {
-  if (view == NULL || !view->mapped || view->output == NULL || !view->output->active) {
+  if (view == NULL
+      || !view->mapped
+      || view->output == NULL
+      || !view->output->active
+      || view->output->layout_output == NULL) {
     return;
   }
 
@@ -1786,18 +1791,27 @@ static void choose_outputs(struct greeter_server* server) {
   schedule_output_frames(server);
 }
 
+static void choose_outputs_on_idle(void* data) { choose_outputs(data); }
+
 static void handle_output_destroy(struct wl_listener* listener, void* data) {
   (void)data;
   struct greeter_output* output = wl_container_of(listener, output, destroy);
   struct greeter_server* server = output->server;
 
+  if (output->view != NULL) {
+    struct greeter_view* view = output->view;
+    output->view = NULL;
+    view->output = NULL;
+    wlr_xdg_toplevel_send_close(view->toplevel);
+  }
   wl_list_remove(&output->frame.link);
   wl_list_remove(&output->request_state.link);
   wl_list_remove(&output->destroy.link);
   wl_list_remove(&output->link);
   free(output);
-  if (!server->shutting_down) {
-    choose_outputs(server);
+  if (!server->shutting_down
+      && wl_event_loop_add_idle(wl_display_get_event_loop(server->display), choose_outputs_on_idle, server) == NULL) {
+    wlr_log(WLR_ERROR, "failed to schedule output reconfiguration after destroy");
   }
 }
 
