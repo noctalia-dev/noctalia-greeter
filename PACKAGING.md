@@ -72,7 +72,9 @@ Runtime override: `NOCTALIA_GREETER_ASSETS_DIR` points at an alternate assets tr
 ## Dependencies
 
 No Qt or GTK. UI is Wayland + OpenGL ES (EGL/GLES, or `libepoxy` when separate
-EGL/GLES pkg-config modules are missing).
+EGL/GLES pkg-config modules are missing). The EGL driver must include Wayland
+platform support (e.g. `media-libs/mesa[wayland]` on Gentoo); software rendering
+alone does not provide this capability.
 
 ### Build-time (required)
 

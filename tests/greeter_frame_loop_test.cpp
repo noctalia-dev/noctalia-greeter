@@ -230,7 +230,7 @@ namespace {
     GreeterSurface surface;
     surface.initialize(&context);
     surface.setKeyboardOwner(true);
-    GreeterWindow window(client, gl, context, surface);
+    GreeterWindow window(client, context, surface);
     surface.setWindow(&window);
     require(window.createSurface(), "could not create the test window");
     const auto outputs = client.readyOutputsSorted();

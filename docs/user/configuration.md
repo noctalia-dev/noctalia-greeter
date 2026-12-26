@@ -68,7 +68,7 @@ Set these keys in `greeter.toml`. A command-line `--session` or `--user` value t
 | `[appearance].font_family` | Fontconfig family for the Synced appearance |
 | `[appearance.palette]` | Complete Synced palette; takes precedence over Sync appearance |
 | `[appearance.wallpaper]` | Default wallpaper `path`, `fill_mode`, `fill_color`, `blur`, and `tint`; `fill_color` also works without an image, `fill_mode` accepts `center`, `crop`, `fit`, `stretch`, `repeat`, or `span`, and `blur`/`tint` take an intensity from `0.0` (off, default) to `1.0` |
-| `[appearance.wallpapers.<connector>]` | Per-output wallpaper override using the same fill modes |
+| `[appearance.wallpapers.<connector>]` | Per-output wallpaper override using the same fill modes; unset fields inherit from `[appearance.wallpaper]` |
 | `[clock].enabled` | Show the clock; defaults to `true` |
 | `[clock].position` | `above-panel` (default), `top-left`, `top-center`, `top-right`, `bottom-left`, `bottom-center`, or `bottom-right` |
 | `[clock].time_format` | Time line format; defaults to `{:%H:%M}` |
@@ -88,7 +88,8 @@ Set these keys in `greeter.toml`. A command-line `--session` or `--user` value t
 | `[pointer].accel_profile` | Libinput acceleration profile: `flat` (default) or `adaptive` |
 | `[pointer].accel_speed` | Libinput speed from `-1.0` to `1.0`; omitted leaves the device's speed unchanged |
 | `[keyboard].layout` / `.variant` / `.options` / `.numlock` | XKB keymap |
-| `[auth].allow_empty_password` | Permit an empty submission to start fprintd or smartcard PAM; this does not make password and fingerprint checks run in parallel |
+| `[auth].auto_start_pam` | Start PAM when the password step appears, so fprintd or smartcard runs without Enter; default `false` |
+| `[auth].allow_empty_password` | Permit an empty submission to reach PAM (passwordless, smartcard); fingerprint and password checks stay sequential |
 | `[auth].request_timeout` | Seconds to wait for each greetd reply (`0`–`3600`, default `60`); `0` disables the watchdog |
 
 Display and input settings have task-oriented guides:

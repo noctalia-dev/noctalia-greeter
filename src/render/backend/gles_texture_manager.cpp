@@ -129,7 +129,7 @@ TextureHandle GlesTextureManager::loadFromRaw(
     return {};
   }
 
-  const std::size_t widthBytes4 = static_cast<std::size_t>(width) * 4U;
+  const std::size_t widthBytes4 = widthSize * 4U;
 
   if (format == PixmapFormat::RGBA && actualStride == widthBytes4) {
     return uploadRgba(data, width, height, mipmap);
@@ -139,31 +139,30 @@ TextureHandle GlesTextureManager::loadFromRaw(
     if (actualStride == widthBytes4) {
       return uploadBgra(data, width, height, mipmap);
     }
-    std::vector<std::uint8_t> tight(widthBytes4 * static_cast<std::size_t>(height));
-    for (int y = 0; y < height; ++y) {
-      std::memcpy(tight.data() + static_cast<std::size_t>(y) * widthBytes4, data + y * actualStride, widthBytes4);
+    std::vector<std::uint8_t> tight(widthBytes4 * heightSize);
+    for (std::size_t y = 0; y < heightSize; ++y) {
+      std::memcpy(tight.data() + y * widthBytes4, data + y * actualStride, widthBytes4);
     }
     return uploadBgra(tight.data(), width, height, mipmap);
   }
 
   if (format == PixmapFormat::RGBA) {
-    std::vector<std::uint8_t> tight(widthBytes4 * static_cast<std::size_t>(height));
-    for (int y = 0; y < height; ++y) {
-      std::memcpy(tight.data() + static_cast<std::size_t>(y) * widthBytes4, data + y * actualStride, widthBytes4);
+    std::vector<std::uint8_t> tight(widthBytes4 * heightSize);
+    for (std::size_t y = 0; y < heightSize; ++y) {
+      std::memcpy(tight.data() + y * widthBytes4, data + y * actualStride, widthBytes4);
     }
     return uploadRgba(tight.data(), width, height, mipmap);
   }
 
-  const std::size_t pixelCount = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
-  std::vector<std::uint8_t> rgba(pixelCount * 4);
+  std::vector<std::uint8_t> rgba(widthBytes4 * heightSize);
 
-  for (int y = 0; y < height; ++y) {
-    const std::uint8_t* srcRow = data + (y * actualStride);
-    std::uint8_t* dstRow = rgba.data() + (y * width * 4);
+  for (std::size_t y = 0; y < heightSize; ++y) {
+    const std::uint8_t* srcRow = data + y * actualStride;
+    std::uint8_t* dstRow = rgba.data() + y * widthBytes4;
 
-    for (int x = 0; x < width; ++x) {
-      const std::uint8_t* s = srcRow + (static_cast<std::size_t>(x) * channels);
-      std::uint8_t* d = dstRow + (x * 4);
+    for (std::size_t x = 0; x < widthSize; ++x) {
+      const std::uint8_t* s = srcRow + x * channels;
+      std::uint8_t* d = dstRow + x * 4;
 
       switch (format) {
       case PixmapFormat::BGRA:

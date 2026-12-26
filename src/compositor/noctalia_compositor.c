@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include "compositor/drm_device_filter.h"
 #include "compositor/output_layout_move.h"
 #include "compositor/output_render.h"
 #include "compositor/pointer_config.h"
@@ -19,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/timerfd.h>
 #include <sys/wait.h>
 #include <syslog.h>
@@ -1005,6 +1007,7 @@ static int configured_layout_extents_max_x(struct greeter_server* server, bool s
   struct greeter_output* output;
   wl_list_for_each(output, &server->outputs, link) {
     if (!output->active
+        || output->layout_output == NULL
         || omit_output_for_lid(output, suppress_internal)
         || configured_output_index(server, output->wlr_output) < 0) {
       continue;
@@ -1574,7 +1577,7 @@ static bool enable_layout_output(struct greeter_output* output, int layout_x, in
 }
 
 static void warp_cursor_to_output_center(struct greeter_server* server, struct greeter_output* output) {
-  if (output == NULL || !output->active) {
+  if (output == NULL || !output->active || output->layout_output == NULL) {
     return;
   }
 
@@ -1621,7 +1624,11 @@ static void send_output_geometry(struct greeter_view* view) {
 }
 
 static void configure_view(struct greeter_view* view) {
-  if (view == NULL || !view->mapped || view->output == NULL || !view->output->active) {
+  if (view == NULL
+      || !view->mapped
+      || view->output == NULL
+      || !view->output->active
+      || view->output->layout_output == NULL) {
     return;
   }
 
@@ -1784,18 +1791,27 @@ static void choose_outputs(struct greeter_server* server) {
   schedule_output_frames(server);
 }
 
+static void choose_outputs_on_idle(void* data) { choose_outputs(data); }
+
 static void handle_output_destroy(struct wl_listener* listener, void* data) {
   (void)data;
   struct greeter_output* output = wl_container_of(listener, output, destroy);
   struct greeter_server* server = output->server;
 
+  if (output->view != NULL) {
+    struct greeter_view* view = output->view;
+    output->view = NULL;
+    view->output = NULL;
+    wlr_xdg_toplevel_send_close(view->toplevel);
+  }
   wl_list_remove(&output->frame.link);
   wl_list_remove(&output->request_state.link);
   wl_list_remove(&output->destroy.link);
   wl_list_remove(&output->link);
   free(output);
-  if (!server->shutting_down) {
-    choose_outputs(server);
+  if (!server->shutting_down
+      && wl_event_loop_add_idle(wl_display_get_event_loop(server->display), choose_outputs_on_idle, server) == NULL) {
+    wlr_log(WLR_ERROR, "failed to schedule output reconfiguration after destroy");
   }
 }
 
@@ -2612,17 +2628,134 @@ static bool dir_has_cursor_theme(const char* dir) {
 
 // accepts either an icon directory or a package/prefix root containing share/icons;
 // colon-separated lists are passed through untouched
-static void resolve_cursor_path(char* path, size_t path_size) {
-  if (strchr(path, ':') != NULL || dir_has_cursor_theme(path)) {
-    return;
-  }
+static void set_cursor_path(const char* path) {
   char nested[PATH_MAX];
-  if (snprintf(nested, sizeof(nested), "%s/share/icons", path) < (int)sizeof(nested) && dir_has_cursor_theme(nested)) {
-    wlr_log(WLR_INFO, "cursor path: using %s", nested);
-    snprintf(path, path_size, "%s", nested);
-    return;
+  if (strchr(path, ':') == NULL && !dir_has_cursor_theme(path)) {
+    int length = snprintf(nested, sizeof(nested), "%s/share/icons", path);
+    if (length >= 0 && (size_t)length < sizeof(nested) && dir_has_cursor_theme(nested)) {
+      wlr_log(WLR_INFO, "cursor path: using %s", nested);
+      path = nested;
+    } else {
+      wlr_log(WLR_ERROR, "cursor path '%s' (or its share/icons) has no cursor theme; using it as given", path);
+    }
   }
-  wlr_log(WLR_ERROR, "cursor path '%s' (or its share/icons) has no cursor theme; using it as given", path);
+  setenv("XCURSOR_PATH", path, 1);
+}
+
+#define DISPLAY_GPU_WAIT_ATTEMPTS 20
+#define DISPLAY_GPU_WAIT_NSEC 500000000L
+
+static bool is_drm_card_name(const char* name) {
+  if (strncmp(name, "card", 4) != 0 || name[4] == '\0') {
+    return false;
+  }
+  for (const char* p = name + 4; *p != '\0'; ++p) {
+    if (!isdigit((unsigned char)*p)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool drm_card_has_connected_output(const char* card) {
+  DIR* dir = opendir("/sys/class/drm");
+  if (dir == NULL) {
+    return false;
+  }
+  size_t card_len = strlen(card);
+  bool connected = false;
+  const struct dirent* entry;
+  while (!connected && (entry = readdir(dir)) != NULL) {
+    if (strncmp(entry->d_name, card, card_len) != 0 || entry->d_name[card_len] != '-') {
+      continue;
+    }
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "/sys/class/drm/%s/status", entry->d_name);
+    FILE* file = fopen(path, "r");
+    if (file == NULL) {
+      continue;
+    }
+    char status[32] = {0};
+    if (fgets(status, sizeof(status), file) != NULL && strncmp(status, "connected", 9) == 0) {
+      connected = true;
+    }
+    fclose(file);
+  }
+  closedir(dir);
+  return connected;
+}
+
+static bool session_has_device(struct wlr_session* session, dev_t dev) {
+  struct wlr_device* device;
+  wl_list_for_each(device, &session->devices, link) {
+    if (device->dev == dev) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static int count_missing_display_gpus(struct wlr_session* session, const char* wlr_drm_devices) {
+  DIR* dir = opendir("/sys/class/drm");
+  if (dir == NULL) {
+    return 0;
+  }
+  int missing = 0;
+  const struct dirent* entry;
+  while ((entry = readdir(dir)) != NULL) {
+    if (!is_drm_card_name(entry->d_name)) {
+      continue;
+    }
+    char path[PATH_MAX];
+    int len = snprintf(path, sizeof(path), "/sys/class/drm/%s/dev", entry->d_name);
+    if (len < 0 || (size_t)len >= sizeof(path)) {
+      continue;
+    }
+    FILE* file = fopen(path, "r");
+    if (file == NULL) {
+      continue;
+    }
+    unsigned int major_num = 0;
+    unsigned int minor_num = 0;
+    bool parsed = fscanf(file, "%u:%u", &major_num, &minor_num) == 2;
+    fclose(file);
+    if (!parsed) {
+      continue;
+    }
+    dev_t card_dev = makedev(major_num, minor_num);
+    if (session_has_device(session, card_dev) || !drm_devices_allows(wlr_drm_devices, card_dev)) {
+      continue;
+    }
+    if (!drm_card_has_connected_output(entry->d_name)) {
+      continue;
+    }
+    compositor_log_stderr(LOG_WARNING, "display GPU %s is not open yet\n", entry->d_name);
+    missing++;
+  }
+  closedir(dir);
+  return missing;
+}
+
+// wlroots skips GPUs it cannot open, e.g. one still held by another DRM master at boot
+static struct wlr_backend* create_backend_with_display_gpus(struct wl_event_loop* loop, struct wlr_session** session) {
+  const char* wlr_drm_devices = getenv("WLR_DRM_DEVICES");
+  for (int attempt = 1;; ++attempt) {
+    struct wlr_backend* backend = wlr_backend_autocreate(loop, session);
+    if (attempt >= DISPLAY_GPU_WAIT_ATTEMPTS) {
+      return backend;
+    }
+    if (backend != NULL && (*session == NULL || count_missing_display_gpus(*session, wlr_drm_devices) == 0)) {
+      return backend;
+    }
+    compositor_log_stderr(LOG_WARNING, "display GPU unavailable, retry %d of %d\n", attempt, DISPLAY_GPU_WAIT_ATTEMPTS);
+    if (backend != NULL) {
+      wlr_backend_destroy(backend);
+      wlr_session_destroy(*session);
+      *session = NULL;
+    }
+    const struct timespec delay = {.tv_sec = 0, .tv_nsec = DISPLAY_GPU_WAIT_NSEC};
+    nanosleep(&delay, NULL);
+  }
 }
 
 int main(int argc, char** argv) {
@@ -2645,7 +2778,7 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  server.backend = wlr_backend_autocreate(wl_display_get_event_loop(server.display), &server.session);
+  server.backend = create_backend_with_display_gpus(wl_display_get_event_loop(server.display), &server.session);
   if (server.backend == NULL) {
     compositor_log_stderr(LOG_ERR, "failed to create wlroots backend\n");
     cleanup_server_resources(&server);
@@ -2700,8 +2833,7 @@ int main(int argc, char** argv) {
   }
 
   if (server.cursor_path[0] != '\0') {
-    resolve_cursor_path(server.cursor_path, sizeof(server.cursor_path));
-    setenv("XCURSOR_PATH", server.cursor_path, 1);
+    set_cursor_path(server.cursor_path);
   }
 
   server.cursor_mgr = wlr_xcursor_manager_create(cursor_theme, cursor_size);

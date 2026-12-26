@@ -49,6 +49,8 @@ private:
   void markGreetdUnavailable(std::string_view reason);
   [[nodiscard]] bool claimAuthSurface(GreeterSurface* surface);
   void releaseAuthSurface(GreeterSurface* surface);
+  [[nodiscard]] bool forwardAuthInput(GreeterSurface* source);
+  void syncAuthInteractivityFrom(GreeterSurface* owner);
   void setupInputCallbacks(WaylandClient& client);
   void syncOutputWindows();
   void syncStateFrom(const GreeterSurface* source);
@@ -69,6 +71,7 @@ private:
   bool m_sceneReady = false;
   bool m_initializing = false;
   bool m_pendingOutputSync = false;
+  bool m_autoStartPending = false;
   bool m_syncingOutputWindows = false;
   bool m_greetdUnavailable = false;
 };
