@@ -1808,6 +1808,14 @@ static void handle_output_destroy(struct wl_listener* listener, void* data) {
   wl_list_remove(&output->request_state.link);
   wl_list_remove(&output->destroy.link);
   wl_list_remove(&output->link);
+  // Same cleanup as disable_output(), otherwise the view keeps a dangling
+  // pointer to the freed greeter_output.
+  if (output->view != NULL) {
+    struct greeter_view* view = output->view;
+    output->view = NULL;
+    view->output = NULL;
+    wlr_xdg_toplevel_send_close(view->toplevel);
+  }
   free(output);
   if (!server->shutting_down
       && wl_event_loop_add_idle(wl_display_get_event_loop(server->display), choose_outputs_on_idle, server) == NULL) {
