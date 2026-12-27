@@ -7,6 +7,7 @@
 #include "greeter/greeter_surface.h"
 #include "greeter/greeter_window.h"
 #include "greeter/logind_resume.h"
+#include "greeter/open_sessions.h"
 #include "render/render_context.h"
 #include "render/text/glyph_registry.h"
 #include "ui/controls/input.h"
@@ -74,6 +75,8 @@ bool Greeter::initialize(WaylandClient& client) {
   const greeter::GreeterPreferences prefs = greeter::loadGreeterPreferences();
 
   m_greetdClient.setRequestTimeout(std::chrono::seconds(prefs.authRequestTimeoutSec));
+  m_fingerprintCommand = prefs.fingerprintUnlockCommand;
+  greeter::setOpenSessionsShown(prefs.showOpenSessions);
 
   Input::setPasswordMaskStyle(
       prefs.passwordMaskStyle == greeter::PasswordMaskStyle::RandomIcons ? Input::PasswordMaskStyle::RandomIcons
@@ -157,7 +160,9 @@ int Greeter::run(WaylandClient& client, const std::atomic<bool>& shutdownRequest
 
   LogindResumeMonitor resumeMonitor;
   if (std::getenv("GREETD_SOCK") != nullptr) {
-    (void)resumeMonitor.start([this]() { m_exitRequested = true; });
+    (void)resumeMonitor.start(
+        [this]() { m_exitRequested = true; }, [this](bool active) { onSessionActiveChanged(active); }
+    );
   }
 
   while (!m_exitRequested && !shutdownRequested.load(std::memory_order_relaxed)) {
@@ -183,6 +188,8 @@ int Greeter::run(WaylandClient& client, const std::atomic<bool>& shutdownRequest
     const int clockTimeoutMs = 1000 - static_cast<int>(currentSecondRemainder);
     const int timeoutMs = eventTimeoutMs < 0 ? clockTimeoutMs : std::min(eventTimeoutMs, clockTimeoutMs);
 
+    syncFingerprint();
+
     while (wl_display_prepare_read(display) != 0) {
       if (wl_display_dispatch_pending(display) < 0) {
         logWaylandDispatchError(display, "dispatch_pending");
@@ -191,13 +198,14 @@ int Greeter::run(WaylandClient& client, const std::atomic<bool>& shutdownRequest
     }
 
     GPollFD glibPoll{};
+    glibPoll.fd = -1;
     int glibPriority = 0;
     int pollTimeout = timeoutMs;
     if (resumeMonitor.active()) {
       resumeMonitor.prepareDispatch(glibPriority, glibPoll, pollTimeout);
     }
 
-    pollfd pfds[3]{};
+    pollfd pfds[4]{};
     pfds[0].fd = wl_display_get_fd(display);
     pfds[0].events = POLLIN;
     int pollCount = 1;
@@ -220,12 +228,21 @@ int Greeter::run(WaylandClient& client, const std::atomic<bool>& shutdownRequest
       ++pollCount;
     }
 
+    int fingerprintIndex = -1;
+    if (m_fingerprint.fd() >= 0) {
+      fingerprintIndex = pollCount;
+      pfds[pollCount].fd = m_fingerprint.fd();
+      pfds[pollCount].events = POLLIN;
+      ++pollCount;
+    }
+
     const int pollResult = poll(pfds, static_cast<nfds_t>(pollCount), pollTimeout);
+    // Always, even on timeout: a source that was already ready is dispatched here.
+    if (glibIndex >= 0) {
+      glibPoll.revents = pollResult > 0 ? static_cast<gushort>(pfds[glibIndex].revents) : 0;
+    }
+    resumeMonitor.checkDispatch(glibPriority, glibPoll);
     if (pollResult > 0) {
-      if (glibIndex >= 0 && pfds[glibIndex].revents != 0) {
-        glibPoll.revents = static_cast<gushort>(pfds[glibIndex].revents);
-        resumeMonitor.checkDispatch(glibPriority, glibPoll);
-      }
       if ((pfds[0].revents & POLLIN) != 0) {
         wl_display_read_events(display);
       } else {
@@ -233,6 +250,9 @@ int Greeter::run(WaylandClient& client, const std::atomic<bool>& shutdownRequest
       }
       if (greetdIndex >= 0 && (pfds[greetdIndex].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
         onGreetdReadable();
+      }
+      if (fingerprintIndex >= 0 && (pfds[fingerprintIndex].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+        onFingerprintReadable();
       }
     } else {
       wl_display_cancel_read(display);
@@ -431,6 +451,67 @@ void Greeter::setActiveSurface(GreeterSurface* surface) {
   m_activeSurface = surface;
   for (auto& view : m_views) {
     view.surface->setKeyboardOwner(view.surface.get() == surface);
+  }
+}
+
+void Greeter::onSessionActiveChanged(bool active) {
+  if (active == m_sessionActive) {
+    return;
+  }
+  m_sessionActive = active;
+  if (active) {
+    // Back in front: who has a session open may have changed, and the reader can be offered again.
+    m_fingerprintDoneFor.reset();
+    for (auto& view : m_views) {
+      view.surface->refreshOpenSessions();
+    }
+  }
+}
+
+void Greeter::syncFingerprint() {
+  m_fingerprint.reap();
+  GreeterSurface* source = m_activeSurface;
+  if (source == nullptr && !m_views.empty()) {
+    source = m_views.front().surface.get();
+  }
+  const std::optional<std::string> wanted = m_fingerprintCommand.empty() || source == nullptr || !m_sessionActive
+      ? std::nullopt
+      : source->fingerprintCandidate();
+  if (wanted != m_fingerprintDoneFor) {
+    m_fingerprintDoneFor.reset();
+  }
+  if (!wanted.has_value()) {
+    if (m_fingerprint.running()) {
+      m_fingerprint.stop();
+      broadcastFingerprintEvent("unavailable");
+    }
+    return;
+  }
+  if (m_fingerprintDoneFor == wanted || (m_fingerprint.running() && m_fingerprint.user() == *wanted)) {
+    return;
+  }
+  if (!m_fingerprint.start(m_fingerprintCommand, *wanted)) {
+    m_fingerprintDoneFor = wanted;
+    broadcastFingerprintEvent("unavailable");
+  }
+}
+
+void Greeter::onFingerprintReadable() {
+  const std::string user = m_fingerprint.user();
+  for (const auto& line : m_fingerprint.readLines()) {
+    broadcastFingerprintEvent(line);
+  }
+  if (!m_fingerprint.running()) {
+    // Over (matched, out of attempts, or it failed): not again for this user until reselected.
+    m_fingerprintDoneFor = user;
+    m_fingerprint.stop();
+    broadcastFingerprintEvent("");
+  }
+}
+
+void Greeter::broadcastFingerprintEvent(const std::string& event) {
+  for (auto& view : m_views) {
+    view.surface->setFingerprintEvent(event);
   }
 }
 
