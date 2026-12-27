@@ -130,6 +130,23 @@ namespace {
     return result;
   }
 
+  // greeter.toml wins key by key, including when the palette comes from Sync.
+  [[nodiscard]] greeter::config::GreeterTomlAppearance mergeStyleAppearance(
+      const greeter::config::GreeterTomlAppearance& fallback, const greeter::config::GreeterTomlAppearance& preferred
+  ) {
+    greeter::config::GreeterTomlAppearance result = fallback;
+    if (preferred.themeMode.has_value()) {
+      result.themeMode = preferred.themeMode;
+    }
+    if (preferred.cornerRadiusScale.has_value()) {
+      result.cornerRadiusScale = preferred.cornerRadiusScale;
+    }
+    if (preferred.fontFamily.has_value()) {
+      result.fontFamily = preferred.fontFamily;
+    }
+    return result;
+  }
+
   // Precondition: appearance.hasCompletePalette().
   [[nodiscard]] std::optional<GreeterSyncedAppearance>
   convertTomlAppearance(const greeter::config::GreeterTomlAppearance& appearance) {
@@ -176,7 +193,7 @@ std::optional<GreeterSyncedAppearance> loadGreeterSyncedAppearance() {
   const auto syncPath = greeter::appearance::syncConfPath();
   greeter::config::GreeterSyncFile sync = greeter::config::loadSync(syncPath);
   if (sync.appearance.hasCompletePalette()) {
-    if (auto fromSync = convertTomlAppearance(sync.appearance)) {
+    if (auto fromSync = convertTomlAppearance(mergeStyleAppearance(sync.appearance, config.appearance))) {
       return fromSync;
     }
   }
@@ -189,7 +206,7 @@ std::optional<GreeterSyncedAppearance> loadGreeterSyncedAppearance() {
     } else {
       kLog.info("migrated legacy appearance.json into {}", syncPath.string());
     }
-    return convertTomlAppearance(legacy->appearance);
+    return convertTomlAppearance(mergeStyleAppearance(legacy->appearance, config.appearance));
   }
 
   return std::nullopt;

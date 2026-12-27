@@ -430,6 +430,24 @@ wallpaper_fallback_test = executable(
 
 test('wallpaper-fallback', wallpaper_fallback_test)
 
+appearance_precedence_test = executable(
+  'appearance-precedence-test',
+  sources: _apply_appearance_support_sources + files(
+    'src/greeter/appearance_config.cpp',
+    'src/render/core/color.cpp',
+    'tests/appearance_precedence_test.cpp',
+  ),
+  dependencies: [nlohmann_dep, tomlplusplus_dep],
+  include_directories: _greeter_tools_inc,
+  cpp_args: [
+    '-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow',
+    '-DNOCTALIA_GREETER_TESTING',
+  ],
+  build_by_default: false,
+)
+
+test('appearance-precedence', appearance_precedence_test)
+
 jxl_decoder_test = executable(
   'jxl-decoder-test',
   sources: files(
