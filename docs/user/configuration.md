@@ -91,6 +91,8 @@ Set these keys in `greeter.toml`. A command-line `--session` or `--user` value t
 | `[auth].auto_start_pam` | Start PAM when the password step appears, so fprintd or smartcard runs without Enter; default `false` |
 | `[auth].allow_empty_password` | Permit an empty submission to reach PAM (passwordless, smartcard); fingerprint and password checks stay sequential |
 | `[auth].request_timeout` | Seconds to wait for each greetd reply (`0`–`3600`, default `60`); `0` disables the watchdog |
+| `[auth].show_open_sessions` | Mark with a padlock, in the user list, each user who has a graphical session open on this seat (`false` by default: anyone at the login screen would see who is logged in). The padlock says only that a session is there, not that it is locked |
+| `[auth].fingerprint_unlock_command` | Needs `show_open_sessions`. Offered next to the password for a user with exactly one graphical session open on this seat (with two, which one to unlock would be a guess), while this greeter holds the seat and greetd runs no conversation (a submitted password, or the one `auto_start_pam` starts for `pam_fprintd`, which then has the reader): run as `command <user>`, it verifies that user's fingerprint with root's help and, on a match, brings back and unlocks their session. It reports one word per line on standard output: `ready`, `retry`, `no-match`, `exhausted`, `unavailable`, `failed` (the finger matched but the session could not be brought back) or `matched` (the session is in front and unlocked). Unset: no fingerprint at the greeter |
 
 Display and input settings have task-oriented guides:
 

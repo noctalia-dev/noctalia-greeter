@@ -11,6 +11,7 @@
 #include "greeter/greeter_preferences.h"
 #include "greeter/greeter_sessions.h"
 #include "greeter/greeter_window.h"
+#include "greeter/open_sessions.h"
 #include "greeter/power_actions.h"
 #include "render/core/renderer.h"
 #include "render/core/texture_manager.h"
@@ -79,6 +80,8 @@ namespace {
 
   constexpr std::size_t kUserDropdownMaxVisibleRows = 8;
   constexpr std::size_t kSelectorMenuMaxVisibleRows = 8;
+  constexpr std::string_view kPasswordPlaceholder = "Type password";
+  constexpr std::string_view kPasswordOrFingerprintPlaceholder = "Password or fingerprint";
   const float kUserMenuPadding = Style::spaceSm();
   const float kUserMenuRowGap = Style::spaceXs();
   const float kUserMenuRowIconGap = Style::spaceSm();
@@ -325,7 +328,7 @@ void GreeterSurface::initialize(RenderContext* context) {
   m_root.addChild(std::move(panel));
 
   auto pwField = std::make_unique<Input>();
-  pwField->setPlaceholder("Type password");
+  pwField->setPlaceholder(kPasswordPlaceholder);
   pwField->setPasswordMode(true);
   pwField->setControlHeight(Style::controlHeight());
   pwField->setOnChange([this](const std::string& value) { m_password = value; });
@@ -531,6 +534,22 @@ void GreeterSurface::initialize(RenderContext* context) {
   m_statusLabel = status.get();
   m_statusLabel->setZIndex(6);
   m_root.addChild(std::move(status));
+
+  auto fingerprint = std::make_unique<Glyph>();
+  fingerprint->setGlyph("fingerprint");
+  fingerprint->setHitTestVisible(false);
+  fingerprint->setVisible(false);
+  m_fingerprintGlyph = fingerprint.get();
+  m_fingerprintGlyph->setZIndex(6);
+  m_root.addChild(std::move(fingerprint));
+
+  auto subtitleLock = std::make_unique<Glyph>();
+  subtitleLock->setGlyph("lock");
+  subtitleLock->setHitTestVisible(false);
+  subtitleLock->setVisible(false);
+  m_subtitleLockGlyph = subtitleLock.get();
+  m_subtitleLockGlyph->setZIndex(6);
+  m_root.addChild(std::move(subtitleLock));
 
   auto configErrorBanner = std::make_unique<RectNode>();
   configErrorBanner->setHitTestVisible(false);
@@ -846,6 +865,8 @@ void GreeterSurface::mirrorStateFrom(const GreeterSurface& other) {
   m_username = other.m_username;
   m_status = other.m_status;
   m_statusIsError = other.m_statusIsError;
+  m_statusFromFingerprint = other.m_statusFromFingerprint;
+  m_openSessionUsers = other.m_openSessionUsers;
 
   if (schemeChanged && m_selectedScheme < m_schemeNames.size()) {
     applyScheme(m_selectedScheme);
@@ -1116,6 +1137,8 @@ void GreeterSurface::enterPasswordStep(std::size_t userIndex) {
   }
   m_selectedUser = userIndex;
   setUsername(m_users[userIndex]);
+  // Fresh: a session may have opened or closed since the list was loaded.
+  m_openSessionUsers = greeter::openSessionUsers();
   m_userMenuOpen = false;
   m_userMenuSearchQuery.clear();
   m_passwordVisible = true;
@@ -1314,10 +1337,31 @@ void GreeterSurface::layoutScene(std::uint32_t width, std::uint32_t height) {
   headerY += headerGlyphBlock;
 
   if (m_formSubtitleLabel->visible()) {
-    m_formSubtitleLabel->setPosition(
-        (std::round(panelX + (panelWidth - m_formSubtitleLabel->width()) * 0.5f)), (headerY)
-    );
+    // A padlock after the name when this user already has a session open.
+    const bool locked = m_selectedUser < m_users.size() && m_openSessionUsers.contains(m_users[m_selectedUser]);
+    float lockW = 0.0f;
+    float lockGap = 0.0f;
+    if (locked) {
+      m_subtitleLockGlyph->setGlyphSize(m_formSubtitleLabel->fontSize());
+      m_subtitleLockGlyph->setColor(colorForRole(ColorRole::OnSurfaceVariant));
+      (void)m_subtitleLockGlyph->measure(*renderer);
+      const auto metrics = renderer->measureGlyph(m_subtitleLockGlyph->codepoint(), m_subtitleLockGlyph->fontSize());
+      lockW = metrics.right - metrics.left;
+      lockGap = Style::spaceXs();
+    }
+    const float subtitleX = std::round(panelX + (panelWidth - m_formSubtitleLabel->width() - lockGap - lockW) * 0.5f);
+    m_formSubtitleLabel->setPosition(subtitleX, headerY);
+    m_subtitleLockGlyph->setVisible(locked);
+    if (locked) {
+      const auto metrics = renderer->measureGlyph(m_subtitleLockGlyph->codepoint(), m_subtitleLockGlyph->fontSize());
+      m_subtitleLockGlyph->setPosition(
+          subtitleX + m_formSubtitleLabel->width() + lockGap - metrics.left,
+          std::round(headerY + m_formSubtitleLabel->height() * 0.5f - (metrics.top + metrics.bottom) * 0.5f)
+      );
+    }
     headerY += subtitleGap;
+  } else {
+    m_subtitleLockGlyph->setVisible(false);
   }
   const float contentTop = panelY + panelTopPadding + headerBlockHeight;
 
@@ -1421,8 +1465,28 @@ void GreeterSurface::layoutScene(std::uint32_t width, std::uint32_t height) {
       }
     }
 
-    m_passwordField->setSize(inputWidth, 0.0f);
-    m_passwordField->setPosition((contentLeft), (contentTop));
+    // The fingerprint glyph takes a square on the left of the field while it is offered.
+    const bool fingerprintShown = m_fingerprintCue != FingerprintCue::Hidden;
+    const float fingerprintW = fingerprintShown ? Style::controlHeight() : 0.0f;
+    const float fingerprintGap = fingerprintShown ? gap : 0.0f;
+    m_fingerprintGlyph->setVisible(fingerprintShown);
+    if (fingerprintShown) {
+      m_fingerprintGlyph->setGlyph(m_fingerprintCue == FingerprintCue::Off ? "fingerprint-off" : "fingerprint");
+      m_fingerprintGlyph->setGlyphSize(Style::fontSizeTitle());
+      m_fingerprintGlyph->setColor(
+          m_fingerprintCue == FingerprintCue::Ready       ? colorForRole(ColorRole::Primary)
+              : m_fingerprintCue == FingerprintCue::Error ? colorForRole(ColorRole::Error)
+                                                          : colorForRole(ColorRole::OnSurfaceVariant)
+      );
+      (void)m_fingerprintGlyph->measure(*renderer);
+      const auto metrics = renderer->measureGlyph(m_fingerprintGlyph->codepoint(), m_fingerprintGlyph->fontSize());
+      m_fingerprintGlyph->setPosition(
+          std::round(contentLeft + fingerprintW * 0.5f - (metrics.left + metrics.right) * 0.5f),
+          std::round(contentTop + Style::controlHeight() * 0.5f - (metrics.top + metrics.bottom) * 0.5f)
+      );
+    }
+    m_passwordField->setSize(inputWidth - fingerprintW - fingerprintGap, 0.0f);
+    m_passwordField->setPosition((contentLeft + fingerprintW + fingerprintGap), (contentTop));
     m_passwordField->layout(*renderer);
 
     m_loginButton->setSize(buttonWidth, Style::controlHeight());
@@ -1439,6 +1503,7 @@ void GreeterSurface::layoutScene(std::uint32_t width, std::uint32_t height) {
     }
   } else {
     m_backButton->setVisible(false);
+    m_fingerprintGlyph->setVisible(false);
   }
 
   const float sessionY = m_passwordVisible ? (contentTop + Style::controlHeight() + sessionRowGap)
@@ -1994,6 +2059,7 @@ void GreeterSurface::updateStatus(const std::string& text, bool isError) {
   // Empty text clears the line; non-empty text shows as an error or, for PAM
   // info prompts, as a neutral hint rather than being discarded.
   m_status = text;
+  m_statusFromFingerprint = false;
   m_statusIsError = isError;
   if (m_statusLabel != nullptr) {
     m_statusLabel->setText(text);
@@ -2002,7 +2068,99 @@ void GreeterSurface::updateStatus(const std::string& text, bool isError) {
   requestLayout();
 }
 
+std::optional<std::string> GreeterSurface::fingerprintCandidate() const {
+  // Not while greetd runs a conversation (a password, or auto_start_pam's pam_fprintd: the reader would
+  // be claimed twice), and only for a user with exactly one session to go back to: with two, the target
+  // would be a guess.
+  if (!m_passwordVisible
+      || m_authSessionStarted
+      || m_authenticating
+      || m_secretPromptWaiting
+      || m_selectedUser >= m_users.size()) {
+    return std::nullopt;
+  }
+  const std::string& user = m_users[m_selectedUser];
+  const auto it = m_openSessionUsers.find(user);
+  if (it == m_openSessionUsers.end() || it->second != 1) {
+    return std::nullopt;
+  }
+  return user;
+}
+
+void GreeterSurface::setFingerprintEvent(const std::string& event) {
+  // What the status line says for each report; nothing means leave it alone.
+  std::optional<std::pair<std::string, bool>> status;
+  FingerprintCue cue = m_fingerprintCue;
+  if (event == "ready") {
+    cue = FingerprintCue::Ready;
+    if (m_statusFromFingerprint) {
+      status = std::pair{std::string{}, false};
+    }
+  } else if (event == "retry") {
+    cue = FingerprintCue::Ready;
+    status = std::pair{std::string{"Try your finger again"}, false};
+  } else if (event == "no-match") {
+    cue = FingerprintCue::Error;
+    status = std::pair{std::string{"Fingerprint not recognized"}, true};
+  } else if (event == "exhausted") {
+    cue = FingerprintCue::Off;
+    status = std::pair{std::string{"Too many fingerprint attempts; use your password"}, true};
+  } else if (event == "failed") {
+    // The finger matched, but that session could not be brought back (it closed, or the switch failed).
+    cue = FingerprintCue::Off;
+    status = std::pair{std::string{"Could not unlock that session; use your password"}, true};
+  } else if (event == "matched") {
+    cue = FingerprintCue::Ready;
+    status = std::pair{std::string{"Unlocking your session…"}, false};
+  } else if (event == "unavailable" || event.empty()) {
+    // Not offered (any more): back to the password alone. A final message stays where it is.
+    cue = event.empty() && m_fingerprintCue == FingerprintCue::Off ? FingerprintCue::Off : FingerprintCue::Hidden;
+    if (event == "unavailable" && m_statusFromFingerprint) {
+      status = std::pair{std::string{}, false};
+    }
+  } else {
+    return;
+  }
+  if (event == "matched" && m_passwordVisible) {
+    // The seat goes to that session. This login screen stays idle on its VT for the next switch:
+    // back to the user list, nothing typed left in the field.
+    m_fingerprintCue = FingerprintCue::Hidden;
+    if (showsUserDropdown()) {
+      runBackAction();
+    } else {
+      m_passwordField->setValue("");
+      m_password.clear();
+      updateStatus("", false);
+    }
+    return;
+  }
+  const bool cueChanged = cue != m_fingerprintCue;
+  m_fingerprintCue = cue;
+  if (m_passwordField != nullptr && !m_secretPromptWaiting) {
+    m_passwordField->setPlaceholder(
+        cue == FingerprintCue::Hidden || cue == FingerprintCue::Off ? kPasswordPlaceholder
+                                                                    : kPasswordOrFingerprintPlaceholder
+    );
+  }
+  // A PAM message (a failed password, a prompt) is not overwritten by the reader's "ready".
+  if (status.has_value() && (m_statusFromFingerprint || m_status.empty() || !status->first.empty())) {
+    updateStatus(status->first, status->second);
+    m_statusFromFingerprint = !status->first.empty();
+  } else if (cueChanged) {
+    requestLayout();
+  }
+}
+
+void GreeterSurface::refreshOpenSessions() {
+  auto users = greeter::openSessionUsers();
+  if (users != m_openSessionUsers) {
+    m_openSessionUsers = std::move(users);
+    requestLayout();
+  }
+}
+
 void GreeterSurface::loadUsers() {
+  m_openSessionUsers = greeter::openSessionUsers();
   m_users.clear();
   m_userUids.clear();
   m_userIconPaths.clear();
@@ -2422,6 +2580,8 @@ void GreeterSurface::openUserMenu() {
   }
   m_userMenuOpen = true;
   m_sessionMenuOpen = false;
+  // Padlocks as of now: a session may have opened or closed since the list was loaded.
+  m_openSessionUsers = greeter::openSessionUsers();
   clearSessionMenu();
   m_userMenuSearchQuery.clear();
   if (m_userMenuSearchField != nullptr) {
@@ -3579,6 +3739,10 @@ void GreeterSurface::clearUserMenuRows() {
   for (auto* icon : m_userMenuRowIcons) {
     (void)m_root.removeChild(icon);
   }
+  for (auto* lock : m_userMenuRowLocks) {
+    (void)m_root.removeChild(lock);
+  }
+  m_userMenuRowLocks.clear();
   for (auto* area : m_userMenuAreas) {
     m_inputDispatcher.invalidatePointersFor(area);
     (void)m_root.removeChild(area);
@@ -3855,6 +4019,24 @@ void GreeterSurface::refreshUserMenuRows() {
         innerX + Style::spaceSm() + iconW + kUserMenuRowIconGap, rowY + std::round((rowH - labelPtr->height()) * 0.5f)
     );
     m_userMenuLabels.push_back(labelPtr);
+
+    if (m_openSessionUsers.contains(m_users[userIndex])) {
+      auto lock = std::make_unique<Glyph>();
+      auto* lockPtr = lock.get();
+      lockPtr->setGlyph("lock");
+      lockPtr->setGlyphSize(Style::fontSizeBody());
+      lockPtr->setColor(colorForRole(ColorRole::OnSurfaceVariant));
+      lockPtr->setHitTestVisible(false);
+      lockPtr->setZIndex(52);
+      m_root.addChild(std::move(lock));
+      (void)lockPtr->measure(*renderer);
+      const auto lockMetrics = renderer->measureGlyph(lockPtr->codepoint(), lockPtr->fontSize());
+      lockPtr->setPosition(
+          labelPtr->x() + labelPtr->width() + Style::spaceSm() - lockMetrics.left,
+          rowY + std::round(rowH * 0.5f - (lockMetrics.top + lockMetrics.bottom) * 0.5f)
+      );
+      m_userMenuRowLocks.push_back(lockPtr);
+    }
 
     auto area = std::make_unique<InputArea>();
     auto* areaPtr = area.get();

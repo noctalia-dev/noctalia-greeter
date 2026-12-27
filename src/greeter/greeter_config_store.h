@@ -85,6 +85,8 @@ namespace greeter::config {
     std::optional<bool> authAllowEmptyPassword;
     std::optional<bool> authAutoStartPam;
     std::optional<int> authRequestTimeoutSec;
+    std::optional<std::string> authFingerprintUnlockCommand;
+    std::optional<bool> authShowOpenSessions;
 
     std::optional<bool> clockEnabled;
     std::optional<std::string> clockPosition;

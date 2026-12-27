@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -85,6 +86,14 @@ public:
   [[nodiscard]] bool authInProgress() const noexcept { return m_authenticating; }
   // Text currently shown on this surface's status line.
   [[nodiscard]] const std::string& statusText() const noexcept { return m_status; }
+
+  // The user whose open session a fingerprint may unlock right now: on the password step (not the one
+  // that sets a first password), with a session open on this seat.
+  [[nodiscard]] std::optional<std::string> fingerprintCandidate() const;
+  // A line from the fingerprint unlock command (see FingerprintHelper), or "" once it is over.
+  void setFingerprintEvent(const std::string& event);
+  // Reads again who has a session open (the seat came back to this greeter, sessions may have ended).
+  void refreshOpenSessions();
 
   void onPointerLeave();
   void onPointerEvent(float x, float y, std::uint32_t button, bool pressed);
@@ -247,6 +256,17 @@ private:
   Button* m_loginButton = nullptr;
   Button* m_backButton = nullptr;
   Label* m_statusLabel = nullptr;
+  // Left of the password field while the fingerprint of the selected user can unlock their session.
+  Glyph* m_fingerprintGlyph = nullptr;
+  // After the name on the password step: this user has a session open.
+  Glyph* m_subtitleLockGlyph = nullptr;
+  enum class FingerprintCue { Hidden, Ready, Error, Off };
+  FingerprintCue m_fingerprintCue = FingerprintCue::Hidden;
+  // The status line currently shows a fingerprint message (replaced by the next one, kept otherwise).
+  bool m_statusFromFingerprint = false;
+  // Users with a session open on this seat (logind), looked up with the user list.
+  // Users with a session to go back to on this seat, and how many (see greeter::openSessionUsers).
+  std::map<std::string, std::size_t> m_openSessionUsers;
   RectNode* m_configErrorBanner = nullptr;
   Label* m_configErrorHeading = nullptr;
   Label* m_configErrorLabel = nullptr;
@@ -367,6 +387,7 @@ private:
   MenuScroll m_schemeMenuScroll;
   float m_menuScrollRemainder = 0.0f;
   std::vector<Label*> m_userMenuLabels;
+  std::vector<Glyph*> m_userMenuRowLocks;
   std::vector<InputArea*> m_userMenuAreas;
   std::vector<Box*> m_userMenuRows;
   std::vector<Label*> m_sessionMenuLabels;
