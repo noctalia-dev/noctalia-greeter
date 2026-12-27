@@ -21,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <sys/types.h>
+#include <unordered_map>
 #include <vector>
 
 class Box;
@@ -51,6 +52,8 @@ public:
   // Start PAM right away so pam_fprintd can scan without pressing Enter first.
   void startFingerprintAuth();
   void setUsername(const std::string& username);
+  // Short label of the active keyboard layout (e.g. "FR"); empty hides the indicator.
+  void setKeyboardLayoutText(const std::string& text);
   void setOnExitRequested(std::function<void()> callback);
   void setOnStateChanged(std::function<void(GreeterSurface*)> callback);
   void setOnUserSelectionRequested(std::function<bool()> callback);
@@ -247,6 +250,9 @@ private:
   Button* m_loginButton = nullptr;
   Button* m_backButton = nullptr;
   Label* m_statusLabel = nullptr;
+  Label* m_layoutLabel = nullptr;
+  std::string m_layoutText;
+  std::unordered_map<std::string, std::string> m_userSessions;
   RectNode* m_configErrorBanner = nullptr;
   Label* m_configErrorHeading = nullptr;
   Label* m_configErrorLabel = nullptr;
