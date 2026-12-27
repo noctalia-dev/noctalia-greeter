@@ -80,6 +80,7 @@ Set these keys in `greeter.toml`. A command-line `--session` or `--user` value t
 | `[output].layout` | Multi-monitor positions by connector or stable identifier; overrides synced layout |
 | `[output].width` / `.height` | Preferred DRM mode size |
 | `[output].refresh_rate` | Preferred DRM mode refresh rate in hertz, globally or per output |
+| `[output].modelines` | Custom DRM mode per output, as an X11-style modeline |
 | `[output].transforms` | Per-output DRM transform by connector or stable identifier; overrides synced transforms |
 | `[output].scales` | Per-output scale by connector or stable identifier; overrides synced scales |
 | `[output].scale` | Manual UI scale for every output |

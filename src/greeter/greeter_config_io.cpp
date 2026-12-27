@@ -86,6 +86,7 @@ namespace {
         || key == "width"
         || key == "height"
         || key == "refresh_rate"
+        || key == "modelines"
         || key == "transforms";
   }
 
@@ -387,6 +388,12 @@ namespace {
             } else {
               kLog.warn("{}: invalid output.refresh_rate value", path.string());
             }
+          } else if (entryView == "modelines") {
+            if (const auto modelines = stringValue(entryNode)) {
+              config.outputModelines = *modelines;
+            } else {
+              kLog.warn("{}: invalid output.modelines value (expected a string)", path.string());
+            }
           } else if (entryView == "transforms") {
             config.outputTransforms = stringValue(entryNode);
           } else if (entryView == "scales") {
@@ -683,6 +690,12 @@ namespace {
           }
       );
     }
+    insertString(
+        output, "modelines", config.outputModelines,
+        [](toml::table& table, std::string_view key, const std::string& value) {
+          table.insert_or_assign(std::string(key), value);
+        }
+    );
     insertString(
         output, "transforms", config.outputTransforms,
         [](toml::table& table, std::string_view key, const std::string& value) {
@@ -1101,7 +1114,7 @@ namespace greeter::config {
     out << "# [appearance.palette] full color role table, [appearance.wallpaper] "
            "path/fill_mode/fill_color/blur/tint\n";
     out << "# [appearance.wallpapers.<connector>] per-output wallpaper overrides\n";
-    out << "# [output] name/use_synced_settings/layout/scale/scales/width/height/refresh_rate/transforms, "
+    out << "# [output] name/use_synced_settings/layout/scale/scales/width/height/refresh_rate/modelines/transforms, "
            "[idle] timeout, [cursor] theme/size/path\n";
     out << "# [keyboard] layout/variant/options/numlock, [pointer] accel_profile/accel_speed\n";
     out << "# [auth] auto_start_pam (bool), allow_empty_password (bool), request_timeout (0-3600 "
@@ -1270,6 +1283,7 @@ extern "C" void greeter_compositor_config_load(const char* state_dir, struct gre
   );
   copyString(out->output_scales, sizeof(out->output_scales), preferString(config.outputScales, sync.outputScales));
   copyString(out->output_refresh_rate_map, sizeof(out->output_refresh_rate_map), config.outputRefreshRateMap);
+  copyString(out->output_modelines, sizeof(out->output_modelines), config.outputModelines);
 
   if (config.outputScale.has_value() && *config.outputScale >= 1.0f) {
     out->manual_scale = *config.outputScale;

@@ -787,6 +787,23 @@ refresh_rate = "DP-1:120; HDMI-A-1:60"
 
     {
       Fixture fixture(0700, 0600);
+      std::ofstream(fixture.runtimeDirectory / "greeter.toml") << R"toml(
+[output]
+modelines = "Example Monitor 123: 671.40 3840 3888 3920 4000 2160 2163 2168 2238 +hsync -vsync"
+)toml";
+
+      greeter_compositor_config config{};
+      greeter_compositor_config_load(fixture.runtimeDirectory.c_str(), &config);
+      expect(
+          "per-output modelines reach the compositor",
+          std::string_view(config.output_modelines)
+              == "Example Monitor 123: 671.40 3840 3888 3920 4000 2160 2163 2168 2238 +hsync -vsync",
+          true, {}, passed
+      );
+    }
+
+    {
+      Fixture fixture(0700, 0600);
       writeSpanSyncToml(fixture.syncFile);
       greeter::config::clearConfigDiagnostics();
       const auto sync = greeter::config::loadSync(fixture.syncFile);

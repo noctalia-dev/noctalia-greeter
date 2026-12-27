@@ -49,6 +49,8 @@ tomlplusplus_dep   = dependency('tomlplusplus')
 nlohmann_dep       = dependency('nlohmann_json')
 wlroots_dep = dependency('wlroots-0.20', include_type: 'system')
 libinput_dep = dependency('libinput')
+# wlr/backend/drm.h includes libdrm's xf86drmMode.h.
+libdrm_dep = dependency('libdrm')
 
 egl_dep = dependency('egl', required: false)
 gles2_dep = dependency('glesv2', required: false)
@@ -304,6 +306,7 @@ noctalia_greeter_compositor_executable = executable('noctalia-greeter-compositor
     'src/compositor/drm_device_filter.c',
     'src/compositor/noctalia_compositor.c',
     'src/compositor/output_layout_move.c',
+    'src/compositor/output_modeline.c',
     'src/compositor/output_render.c',
     'src/compositor/pointer_config.c',
     'src/compositor/system_keyboard_config.c',
@@ -313,6 +316,7 @@ noctalia_greeter_compositor_executable = executable('noctalia-greeter-compositor
   ),
   dependencies: [
     wlroots_dep,
+    libdrm_dep,
     libinput_dep,
     wayland_server_dep,
     xkbcommon_dep,
@@ -493,6 +497,20 @@ output_layout_move_test = executable(
 )
 
 test('output-layout-move', output_layout_move_test)
+
+output_modeline_test = executable(
+  'output-modeline-test',
+  sources: files(
+    'tests/output_modeline_test.c',
+    'src/compositor/output_modeline.c',
+  ),
+  dependencies: [libdrm_dep],
+  include_directories: include_directories('src'),
+  c_args: ['-Wall', '-Wextra', '-Wpedantic', '-Wconversion'],
+  build_by_default: false,
+)
+
+test('output-modeline', output_modeline_test)
 
 output_render_test = executable(
   'output-render-test',

@@ -9,6 +9,7 @@
   wayland,
   wayland-protocols,
   wlroots_0_20,
+  libdrm,
   libGL,
   libglvnd,
   freetype,
@@ -68,6 +69,7 @@ in
       wayland
       wayland-protocols
       wlroots_0_20
+      libdrm
       libGL
       libglvnd
       freetype

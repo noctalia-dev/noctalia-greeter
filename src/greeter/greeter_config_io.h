@@ -13,6 +13,7 @@ struct greeter_compositor_config {
   int manual_mode_height;
   int manual_mode_refresh_mhz;
   char output_refresh_rate_map[4096];
+  char output_modelines[4096];
   char output_transforms[2048];
   char output_scales[2048];
   int idle_timeout_sec;
