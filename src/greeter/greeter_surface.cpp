@@ -578,6 +578,9 @@ void GreeterSurface::initialize(RenderContext* context) {
   m_shutdownButton->setTooltip("Shut down");
   m_rebootButton = makePowerButton("reload", ColorRole::Secondary, ColorRole::OnSecondary, []() { power::reboot(); });
   m_rebootButton->setTooltip("Restart");
+  m_suspendButton =
+      makePowerButton("moon", ColorRole::Secondary, ColorRole::OnSecondary, [this]() { runSuspendAction(); });
+  m_suspendButton->setTooltip("Suspend");
   if (m_canRebootToFirmware) {
     m_firmwareButton =
         makePowerButton("cpu", ColorRole::Secondary, ColorRole::OnSecondary, []() { power::rebootToFirmwareSetup(); });
@@ -600,10 +603,11 @@ void GreeterSurface::initialize(RenderContext* context) {
   };
   applySyncedPowerButton(m_shutdownButton, "shutdown", "Shut down");
   applySyncedPowerButton(m_rebootButton, "reboot", "Restart");
+  applySyncedPowerButton(m_suspendButton, "suspend", "Suspend");
 
   m_root.setAnimationManager(&m_animations);
   // Keep state changes immediate to avoid hover flicker.
-  for (Button* btn : {m_shutdownButton, m_rebootButton, m_firmwareButton}) {
+  for (Button* btn : {m_shutdownButton, m_rebootButton, m_suspendButton, m_firmwareButton}) {
     if (btn != nullptr) {
       btn->setAnimationManager(nullptr);
     }
@@ -2571,6 +2575,12 @@ void GreeterSurface::runBackAction() {
   commitImmediateFrame(true);
 }
 
+/// Remove focus from the button, then suspends
+void GreeterSurface::runSuspendAction() {
+  setFocusIndex(defaultFocusIndex());
+  power::suspend();
+}
+
 bool GreeterSurface::menuOpen() const noexcept { return m_userMenuOpen || m_sessionMenuOpen || m_schemeMenuOpen; }
 
 void GreeterSurface::rebuildFocusRing() {
@@ -2607,6 +2617,9 @@ void GreeterSurface::rebuildFocusRing() {
   }
   if (m_rebootButton != nullptr && m_rebootButton->inputArea() != nullptr && m_rebootButton->visible()) {
     m_focusRing.push_back({m_rebootButton->inputArea(), []() { power::reboot(); }});
+  }
+  if (m_suspendButton != nullptr && m_suspendButton->inputArea() != nullptr && m_suspendButton->visible()) {
+    m_focusRing.push_back({m_suspendButton->inputArea(), [this]() { runSuspendAction(); }});
   }
   if (m_shutdownButton != nullptr && m_shutdownButton->inputArea() != nullptr && m_shutdownButton->visible()) {
     m_focusRing.push_back({m_shutdownButton->inputArea(), []() { power::powerOff(); }});
@@ -2930,6 +2943,7 @@ void GreeterSurface::layoutPowerButtons(float ox, float oy, float sw, float sh) 
   if (m_powerButtonsPosition == "hidden") {
     m_shutdownButton->setVisible(false);
     m_rebootButton->setVisible(false);
+    m_suspendButton->setVisible(false);
     if (m_firmwareButton != nullptr) {
       m_firmwareButton->setVisible(false);
     }
@@ -2976,7 +2990,7 @@ void GreeterSurface::layoutPowerButtons(float ox, float oy, float sw, float sh) 
 
   // Determine horizontal placement: right-aligned (default) or left-aligned
   if (m_powerButtonsPosition == "bottom-left" || m_powerButtonsPosition == "top-left") {
-    // Left-aligned: firmware → reboot → shutdown (left to right)
+    // Left-aligned: firmware → reboot → suspend -> shutdown (left to right)
     float x = ox + margin;
     if (m_firmwareButton != nullptr) {
       place(m_firmwareButton, x);
@@ -2984,11 +2998,15 @@ void GreeterSurface::layoutPowerButtons(float ox, float oy, float sw, float sh) 
     }
     place(m_rebootButton, x);
     x += size + gap;
+    place(m_suspendButton, x);
+    x += size + gap;
     place(m_shutdownButton, x);
   } else {
-    // Right-aligned (default): shutdown → reboot → firmware (right to left)
+    // Right-aligned (default): shutdown → suspend -> reboot → firmware (right to left)
     float x = ox + sw - size - margin;
     place(m_shutdownButton, x);
+    x -= size + gap;
+    place(m_suspendButton, x);
     x -= size + gap;
     place(m_rebootButton, x);
     if (m_firmwareButton != nullptr) {

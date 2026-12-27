@@ -139,6 +139,7 @@ private:
   void selectSession(std::size_t index);
   void selectScheme(std::size_t index);
   void runBackAction();
+  void runSuspendAction();
   void rebuildFocusRing();
   void applySelectorBoxStyle(Box* box, const InputArea* area);
   void syncPanelSessionChrome();
@@ -254,6 +255,7 @@ private:
   Label* m_clockDateLabel = nullptr;
   Button* m_shutdownButton = nullptr;
   Button* m_rebootButton = nullptr;
+  Button* m_suspendButton = nullptr;
   Button* m_firmwareButton = nullptr;
   bool m_canRebootToFirmware = false;
 

@@ -254,6 +254,18 @@ namespace power {
     );
   }
 
+  bool suspend() {
+    return runSyncedOrFallback(
+        "suspend",
+        {
+            {"systemctl", "suspend"},
+            {"loginctl", "suspend"},
+            {"pm-suspend"},
+            {"zzz"},
+        }
+    );
+  }
+
   bool rebootToFirmwareSetup() {
     return runFirstAvailable(
         "reboot-to-firmware",
