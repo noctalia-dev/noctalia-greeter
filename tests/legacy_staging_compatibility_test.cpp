@@ -414,6 +414,37 @@ fill_color = "#ff0000"
 
     {
       Fixture fixture(0700, 0600);
+      const ScopedStateDirectory stateDirectory(fixture.runtimeDirectory);
+      expect(
+          "multi-output sync applies",
+          greeter::applyAppearanceSyncGreeterConf(
+              std::string(kSyncedOutputLayout), std::string(kSyncedOutputTransforms), std::string(kSyncedOutputScales),
+              std::nullopt
+          ),
+          true, {}, passed
+      );
+      // A single-output sync stages scales/transforms without a layout.
+      expect(
+          "single-output sync applies",
+          greeter::applyAppearanceSyncGreeterConf(
+              std::nullopt, std::string("eDP-1:normal; DP-1:normal"), std::string("eDP-1:1.5"), std::nullopt
+          ),
+          true, {}, passed
+      );
+      const auto merged = greeter::config::loadSync(fixture.runtimeDirectory / "sync.toml");
+      expect(
+          "single-output sync keeps other connectors' scales", merged.outputScales == "eDP-1:1.5; DP-1:2; DP-2:1.25",
+          true, {}, passed
+      );
+      expect(
+          "staged transforms replace matching connectors",
+          merged.outputTransforms == "eDP-1:normal; DP-1:normal; DP-2:normal", true, {}, passed
+      );
+      expect("single-output sync keeps layout", merged.outputLayout == kSyncedOutputLayout, true, {}, passed);
+    }
+
+    {
+      Fixture fixture(0700, 0600);
       std::ofstream(fixture.runtimeDirectory / "greeter.toml") << R"toml(
 [clock]
 enabled = false
