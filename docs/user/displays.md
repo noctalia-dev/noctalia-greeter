@@ -179,7 +179,7 @@ also synchronize transforms; see [Sync with Noctalia](sync.md).
 When no layout or scale override applies, the greeter calculates each output's
 scale from its physical dimensions reported by EDID, falling back to its
 resolution. It uses the selected DRM mode size so cold boot and post-logout
-results match. Automatic scale is capped at `2`.
+results match. Automatic scale is rounded to the nearest `0.25` and capped at `2`.
 
 Scale is resolved independently for each output in this order:
 
