@@ -12,6 +12,7 @@
 #include <dirent.h>
 #include <libinput.h>
 #include <limits.h>
+#include <math.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -423,7 +424,8 @@ output_ui_scale(const struct greeter_server* server, const struct wlr_output* ou
 
   const float dpi = effective_dpi(output, mode_width, mode_height);
   if (dpi > 96.0f) {
-    return clamp_scale(dpi / 96.0f);
+    const float scale = dpi / 96.0f;
+    return scale < 1.2f ? 1.0f : clamp_scale(roundf(scale * 20.0f) / 20.0f);
   }
   const int width = mode_width > 0 ? mode_width : output->width;
   const int height = mode_height > 0 ? mode_height : output->height;
